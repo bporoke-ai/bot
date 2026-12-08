@@ -1,0 +1,1285 @@
+import asyncio
+from html import escape
+import json
+import logging
+import math
+import time
+import os
+import re
+import secrets
+from ipaddress import IPv4Address, AddressValueError
+from subprocess import TimeoutExpired
+from urllib.parse import urlsplit
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+
+import rakbot
+from resources import MIB, memory_budget, launch_headroom
+from proxy_check import local_test, configured_test
+
+
+def allowed(update):
+    return update.effective_user.id == int(os.environ["BOT_OWNER_ID"])
+
+
+def max_bots():
+    limit = int(os.environ.get("BOT_MAX", "1"))
+    if limit < 1:
+        raise ValueError("BOT_MAX must be a positive integer")
+    return limit
+
+
+def bots(context):
+    return context.bot_data.setdefault("bots", {})
+
+
+def running(context):
+    task = context.bot_data.get("launch_task")
+    return (task is not None and not task.done()) or any(
+        item["process"].poll() is None for item in bots(context).values()
+    )
+
+
+def process_rss_kib(pid):
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as file:
+            for line in file:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def resource_snapshot(data):
+    budget = memory_budget()
+    if budget is None:
+        return None
+    samples = [process_rss_kib(entry["process"].pid)
+               for entry in data.get("bots", {}).values() if entry["process"].poll() is None]
+    reserve, per_client, slots = launch_headroom(budget, [v for v in samples if v is not None])
+    return (*budget, reserve, per_client, slots)
+
+
+def resource_summary(data):
+    snapshot = resource_snapshot(data)
+    if snapshot is None:
+        return "Лимит контейнера не обнаружен; защитный порог RAM недоступен."
+    used, limit, reserve, per_client, slots = snapshot
+    return (f"RAM контейнера: {used / MIB:.1f} / {limit / MIB:.1f} МиБ ({100 * used / limit:.1f}%)\n"
+            f"Свободно: {max(0, limit - used) / MIB:.1f} МиБ\n"
+            f"Резерв: {reserve / MIB:.1f} МиБ\n"
+            f"Расчёт на новый процесс: {per_client / MIB:.1f} МиБ\n"
+            f"Дополнительных процессов по RAM: примерно {slots} (без учёта CPU и BOT_MAX)")
+
+
+def memory_summary(data):
+    pids = [os.getpid()] + [entry["process"].pid for entry in data.get("bots", {}).values()
+                            if entry["process"].poll() is None]
+    readings = [process_rss_kib(pid) for pid in pids]
+    available = [value for value in readings if value is not None]
+    if not available:
+        return ""
+    return (f"\nRAM процессов (RSS): {sum(available) / 1024:.1f} МиБ"
+            f" ({len(available)}/{len(pids)} измерено; общая память может учитываться повторно)")
+
+
+def batch_summary(data):
+    entries = data.get("bots", {})
+    total = data.get("batch_total", len(entries))
+    attempted = data.get("batch_attempted", len(entries))
+    active = [entry for entry in entries.values() if entry["process"].poll() is None]
+    snapshots = [read_state_info(entry) for entry in active]
+    states = [item.get("state", "connecting") for item in snapshots]
+    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted") for state in states)
+    in_world = sum(world_evidence(item) for item in snapshots)
+    return (
+        f"Запущено процессов: {len(active)}/{total}\n"
+        f"Соединение установлено: {connected}\n"
+        f"🟢 В игре (получены игровые данные): {in_world}\n"
+        f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
+        f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
+        f"Ожидают соединения: {states.count('connecting')}\n"
+        f"В очереди: {max(0, total - attempted)}\n"
+        f"Не работают: {max(0, attempted - len(active))}"
+    )
+
+
+def selected_bot(context, args):
+    entries = bots(context)
+    if not args and len(entries) == 1:
+        return next(iter(entries.values()))
+    if len(args) == 1 and re.fullmatch(r"[0-9]{1,9}", args[0]):
+        return entries.get(int(args[0]))
+    return None
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=action) for label, action in row]
+        for row in rows
+    ])
+
+
+async def show_screen(update, text, **kwargs):
+    """Edit a button's message; commands and text input start a new screen."""
+    query = update.callback_query
+    if query is not None and not getattr(query.message, "has_protected_content", False):
+        try:
+            return await query.edit_message_text(text, **kwargs)
+        except BadRequest as exc:
+            reason = str(exc).casefold()
+            if "message is not modified" in reason:
+                return
+            if not any(item in reason for item in ("message to edit not found", "message can't be edited", "message cannot be edited")):
+                raise
+    return await update.effective_chat.send_message(text, **kwargs)
+
+
+async def show_long_screen(update, title, body, markup):
+    # Keep the current menu editable; preserve long diagnostics in separate pages.
+    chunks = [body[i:i + 3000] for i in range(0, len(body), 3000)] or [""]
+    await show_screen(update, title + "\n\n" + chunks[0], reply_markup=markup)
+    for index, chunk in enumerate(chunks[1:], 2):
+        await update.effective_message.reply_text(f"{title} ({index}/{len(chunks)})\n\n" + chunk)
+
+
+def load_settings():
+    try:
+        data = json.loads((rakbot.DATA / "settings.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**changes):
+    data = load_settings()
+    data.update(changes)
+    rakbot.DATA.mkdir(mode=0o700, exist_ok=True)
+    path = rakbot.DATA / "settings.json"
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        os.fchmod(file.fileno(), 0o600)
+        json.dump(data, file, ensure_ascii=False)
+    tmp.replace(path)
+
+
+def proxy_enabled():
+    return load_settings().get("proxy") is True
+
+
+def save_proxy(enabled):
+    save_settings(proxy=enabled)
+
+
+def message_running(shared):
+    task = shared.get("message_task")
+    return task is not None and not task.done()
+
+
+def stop_messages(shared):
+    task = shared.pop("message_task", None)
+    if task is not None and not task.done():
+        task.cancel()
+    number = shared.pop("message_bot", None)
+    entries = shared.get("bots", {})
+    targets = entries.values() if number == "auto" else [entries.get(number)]
+    for entry in targets:
+        if entry is None:
+            continue
+        path = entry["status"].with_name("control_request.json")
+        try:
+            if json.loads(path.read_text()).get("action") == "scheduled_chat":
+                path.unlink(missing_ok=True)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def message_options():
+    data = load_settings()
+    texts = data.get("message_texts", [])
+    interval = data.get("message_interval", 60)
+    if not isinstance(texts, list) or not all(isinstance(t, str) and t.strip() and not t.lstrip().startswith("/") and len(t.encode("utf-8")) <= 240 for t in texts):
+        texts = []
+    if type(interval) is not int or not 60 <= interval <= 86400:
+        interval = 60
+    return texts, interval
+
+
+def auto_messages_enabled():
+    return load_settings().get("message_auto") is True
+
+
+def message_settings_keyboard():
+    auto_label = "🟢 Автозапуск: ВКЛ" if auto_messages_enabled() else "⚪ Автозапуск: ВЫКЛ"
+    return keyboard([
+        [(auto_label, "settings:text_auto")],
+        [("📝 Список текстов", "settings:text_list")],
+        [("⏱ Интервал", "settings:text_interval")],
+        [("⏹ Остановить автотекст", "settings:text_stop")],
+        [("↩ Назад", "settings")],
+    ])
+
+
+async def show_message_settings(update, context, action):
+    context.user_data.clear()
+    if action in ("settings:text_stop", "settings:text_auto"):
+        enabled = action == "settings:text_auto" and not auto_messages_enabled()
+        if enabled and not os.environ.get("BOT_AUTOTEXT_TEST_ENDPOINT"):
+            await show_screen(update, "Укажите разрешённый тестовый сервер в BOT_AUTOTEXT_TEST_ENDPOINT (IP:порт).",
+                              reply_markup=message_settings_keyboard())
+            return
+        try:
+            save_settings(message_auto=enabled)
+        except OSError:
+            await show_screen(update, "Не удалось сохранить настройки.", reply_markup=message_settings_keyboard())
+            return
+        if not enabled and (action == "settings:text_stop" or context.bot_data.get("message_bot") == "auto"):
+            stop_messages(context.bot_data)
+    texts, interval = message_options()
+    if action == "settings:text_list":
+        context.user_data["step"] = "message_texts"
+        body = "Пришлите тексты одним сообщением, каждый с новой строки (до 20, до 240 байт каждый). «Очистить» удалит список. Только обычные сообщения, не команды."
+    elif action == "settings:text_interval":
+        context.user_data["step"] = "message_interval"
+        body = "Введите интервал в секундах от 60 до 86400."
+    else:
+        active = context.bot_data.get("message_bot") if message_running(context.bot_data) else None
+        active_text = "автоочередь" if active == "auto" else active if active is not None else "нет"
+        auto = "ВКЛ" if auto_messages_enabled() else "ВЫКЛ"
+        body = f"📝 Тексты для автосообщений\nИнтервал: {interval} сек.\nАвтозапуск: {auto}\nАктивный бот: {active_text}\n\n"
+        body += ("\n".join(f"{i}. {t}" for i, t in enumerate(texts, 1))[:2500] if texts else "Список пуст.")
+        body += ("\n\nАвтозапуск применяется к следующей авторегистрации на указанном тестовом сервере."
+                 "\nОдин общий интервал для всех аккаунтов. Ручной запуск: Статус → нужный бот → Автотекст."
+                 "\nТолько на сервере, где разрешены автоматические сообщения.")
+    await show_screen(update, body, reply_markup=message_settings_keyboard())
+
+
+async def receive_message_settings(update, context, value):
+    step = context.user_data.get("step")
+    if step == "message_texts":
+        texts = [] if value.casefold() == "очистить" else list(dict.fromkeys(t.strip() for t in value.splitlines() if t.strip()))
+        if len(texts) > 20 or any(t.startswith("/") or len(t.encode("utf-8")) > 240 for t in texts):
+            await show_screen(update, "До 20 обычных текстов, каждый до 240 байт. Повторите.")
+            return
+        changes = {"message_texts": texts}
+    else:
+        if not re.fullmatch(r"[0-9]{2,5}", value) or not 60 <= int(value) <= 86400:
+            await show_screen(update, "Введите от 60 до 86400 секунд.")
+            return
+        changes = {"message_interval": int(value)}
+    try:
+        save_settings(**changes)
+    except OSError:
+        await show_screen(update, "Не удалось сохранить настройки.")
+        return
+    stop_messages(context.bot_data)
+    await show_message_settings(update, context, "settings:texts")
+
+
+def autotext_ready(entry):
+    if entry["process"].poll() is not None:
+        return False
+    state = read_state_info(entry)
+    return state.get("state") == "authenticated" or world_evidence(state)
+
+
+def queue_scheduled_message(entry, texts):
+    path = entry["status"].with_name("control_request.json")
+    if path.exists():
+        return False
+    job = {"action": "scheduled_chat", "value": secrets.choice(texts), "time": time.time()}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, ensure_ascii=False))
+    tmp.replace(path)
+    return True
+
+
+async def periodic_messages(shared, entry, texts, interval):
+    try:
+        while entry["process"].poll() is None:
+            await asyncio.sleep(interval)
+            if not autotext_ready(entry):
+                return
+            queue_scheduled_message(entry, texts)
+    except OSError:
+        logging.getLogger(__name__).warning("Autotext stopped: request write failed")
+
+
+async def periodic_auto_messages(shared, texts, interval, endpoint):
+    last = 0
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            entries = shared.get("bots", {})
+            launch = shared.get("launch_task")
+            if (launch is None or launch.done()) and not any(
+                    entry["process"].poll() is None for entry in entries.values()):
+                return
+            ready = sorted(number for number, entry in entries.items()
+                           if entry.get("endpoint") == endpoint and entry["process"].poll() is None
+                           and world_evidence(read_state_info(entry)))
+            for number in [n for n in ready if n > last] + [n for n in ready if n <= last]:
+                if queue_scheduled_message(entries[number], texts):
+                    last = number
+                    break
+    except OSError:
+        logging.getLogger(__name__).warning("Autotext stopped: request write failed")
+
+
+async def toggle_messages(update, context, number):
+    entry = selected_bot(context, [number])
+    shared = context.bot_data
+    if entry is None:
+        await show_screen(update, "Бот не найден.", reply_markup=menu())
+        return
+    if message_running(shared):
+        if shared.get("message_bot") == int(number):
+            stop_messages(shared)
+            message = "Автотекст остановлен."
+        elif shared.get("message_bot") == "auto":
+            message = "Работает автоочередь. Отключите её в настройках текстов для ручного запуска."
+        else:
+            message = "Автотекст уже работает на другом боте. Сначала остановите его."
+    else:
+        texts, interval = message_options()
+        if not texts:
+            message = "Сначала заполните список текстов в настройках."
+        elif not autotext_ready(entry):
+            message = "Нужен работающий бот с подтверждённым входом."
+        else:
+            shared["message_bot"] = int(number)
+            shared["message_task"] = asyncio.create_task(periodic_messages(shared, entry, texts, interval))
+            message = f"Автотекст включён. Первое сообщение через {interval} сек. Остановить можно здесь или в настройках."
+    await show_screen(update, message, reply_markup=bot_keyboard(context, int(number), entry))
+
+
+def normalize_proxy(value):
+    if not value.lower().startswith("socks5://"):
+        value = "socks5://" + value
+    parsed = urlsplit(value)
+    ip = IPv4Address(parsed.hostname or "")
+    if (not ip.is_global or ip.is_multicast or not parsed.port
+            or parsed.path or parsed.query or parsed.fragment):
+        raise ValueError("Invalid public SOCKS5 address")
+    return value
+
+
+def proxy_address():
+    value = load_settings().get("proxy_address")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return normalize_proxy(value)
+    except ValueError:
+        return None
+
+
+def proxy_configured():
+    return proxy_address() is not None
+
+
+async def receive_proxy(update, context, value):
+    try:
+        await update.effective_message.delete()
+    except TelegramError:
+        pass
+    try:
+        address = None if value.casefold() == "очистить" else normalize_proxy(value)
+    except ValueError:
+        await update.effective_chat.send_message("Введите публичный IPv4 и порт SOCKS5 либо «Очистить».")
+        return
+    try:
+        save_settings(proxy=False, proxy_address=address)
+    except OSError:
+        await update.effective_chat.send_message("Не удалось сохранить прокси.")
+        return
+    context.user_data.clear()
+    await update.effective_chat.send_message(
+        "Адрес сохранён. Проверьте прокси и включите его вручную." if address else "Адрес удалён. Прокси выключен.",
+        reply_markup=keyboard([[("↩ Настройки", "settings")]]),
+    )
+
+
+async def show_settings(update, context, toggle=False, tutorial_toggle=False):
+    context.user_data.clear()
+    enabled = proxy_enabled()
+    message = "⚙️ Настройки"
+    tutorial = load_settings().get("tutorial") is True
+    if tutorial_toggle:
+        try:
+            save_settings(tutorial=not tutorial)
+            tutorial = not tutorial
+        except OSError:
+            message += "\nНе удалось сохранить настройки."
+    if toggle:
+        if not enabled and not proxy_configured():
+            message += "\nСначала укажите доверенный SOCKS5-прокси в настройках."
+        else:
+            try:
+                save_proxy(not enabled)
+                enabled = not enabled
+            except OSError:
+                message += "\nНе удалось сохранить настройки."
+    message += "\nПрокси: " + ("включён" if enabled else "выключен")
+    if enabled and not proxy_configured():
+        message += "\nАдрес прокси отсутствует или имеет неверный формат."
+    message += "\nАдрес: " + ("сохранён" if proxy_configured() else "не задан")
+    message += "\nДядя Слава (только Авто): " + ("включён — подходы и диалоги, сложные этапы вручную" if tutorial else "выключен — пропуск обучения")
+    message += "\nИзменение применяется к следующему запуску, текущие подключения не меняются."
+    markup = keyboard([
+        [("Прокси: " + ("🟢 ВКЛ" if enabled else "⚪ ВЫКЛ"), "settings:proxy")],
+        [("✏️ Адрес прокси", "settings:proxy_address")],
+        [("🔍 Проверить прокси", "settings:proxy_check")],
+        [("🧪 Тестовый прокси", "settings:proxy_local")],
+        [("Дядя Слава: " + ("🟢 ВКЛ" if tutorial else "⚪ ВЫКЛ"), "settings:tutorial")],
+        [("📝 Тексты", "settings:texts")],
+        [("↩ Назад", "menu")],
+    ])
+    await show_screen(update, message, reply_markup=markup)
+
+
+def menu():
+    return keyboard([
+        [("👤 Существующий аккаунт", "mode:existing")],
+        [("🤖 Авто", "mode:auto")],
+        [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
+        [("📈 Ресурсы хостинга", "resources"), ("⚙️ Настройки", "settings")],
+    ])
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
+        return
+    context.user_data.clear()
+    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение", reply_markup=menu())
+
+
+async def begin_mode(update, context, mode):
+    if running(context):
+        await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
+        return
+    context.user_data.clear()
+    if mode == "existing":
+        context.user_data.update(step="ip", mode=mode, count=1, accounts=[])
+        await show_screen(update, "Введите IP-адрес игрового сервера:", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        return
+    context.user_data.update(step="count", mode=mode)
+    limit = max_bots()
+    await show_screen(update, 
+        f"Введите количество аккаунтов числом от 1 до {limit} обычным сообщением:",
+        reply_markup=keyboard([[("↩ Назад", "menu")]]),
+    )
+
+
+async def set_count(update, context, value):
+    data = context.user_data
+    limit = max_bots()
+    if data.get("step") != "count" or data.get("mode") != "auto":
+        return
+    if not value.isascii() or not value.isdecimal() or len(value) > len(str(limit)) or not 1 <= int(value) <= limit:
+        await show_screen(update, f"Введите целое число от 1 до {limit}:")
+        return
+    data.update(count=int(value), accounts=[], step="ip")
+    await show_screen(update, "Введите IP-адрес игрового сервера (например, 80.66.82.51):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+
+
+async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
+        return
+    value = update.message.text.strip()
+    data = context.user_data
+
+    if data.get("step") == "proxy_address":
+        await receive_proxy(update, context, value)
+    elif data.get("step") in ("message_texts", "message_interval"):
+        await receive_message_settings(update, context, value)
+    elif data.get("step") == "control_input":
+        await receive_control(update, context, value)
+    elif data.get("step") == "count":
+        await set_count(update, context, value)
+    elif data.get("step") == "ip":
+        try:
+            ip = IPv4Address(value)
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise AddressValueError()
+        except AddressValueError:
+            await show_screen(update, "Введите корректный публичный IPv4-адрес:")
+            return
+        data["ip"] = str(ip)
+        data["step"] = "port"
+        await show_screen(update, "Введите порт игрового сервера (например, 5125):")
+    elif data.get("step") == "port":
+        if not value.isascii() or not value.isdecimal() or len(value) > 5 or not 1 <= int(value) <= 65535:
+            await show_screen(update, "Порт должен быть целым числом от 1 до 65535. Попробуйте ещё раз:")
+            return
+        data["port"] = int(value)
+        if data["mode"] == "auto":
+            used = set()
+            for _ in range(data["count"]):
+                nick = rakbot.random_nick(data["ip"], data["port"], used)
+                used.add(nick.casefold())
+                data["accounts"].append((nick, None))
+            await launch_accounts(update, context)
+        else:
+            data["step"] = "nick"
+            await show_screen(update, "Введите ник аккаунта (Name_Surname):")
+    elif data.get("step") == "nick":
+        if len(value) > 20 or not re.fullmatch(r"[A-Za-z]+_[A-Za-z]+", value):
+            await show_screen(update, "Введите ник в формате Name_Surname, до 20 символов:")
+            return
+        if value.casefold() in {nick.casefold() for nick, _ in data["accounts"]}:
+            await show_screen(update, "Этот ник уже выбран. Введите другой ник:")
+            return
+        data["pending_nick"] = value
+        data["step"] = "password"
+        rows = [[("↩ Отмена", "menu")]]
+        if rakbot.profile_path(data["ip"], data["port"], value).is_file():
+            rows.insert(0, [("Использовать сохранённый пароль", "saved")])
+        await show_screen(update, "Введите пароль аккаунта. Сообщение будет удалено по возможности, но Telegram не является защищённым хранилищем паролей.", reply_markup=keyboard(rows))
+    elif data.get("step") == "password":
+        password = update.effective_message.text
+        try:
+            await update.effective_message.delete()
+        except TelegramError:
+            pass
+        if not password or len(password) > 128:
+            await update.effective_chat.send_message("Введите непустой пароль длиной не более 128 символов:")
+            return
+        await accept_password(update, context, password)
+    else:
+        await show_screen(update, "Выберите действие:", reply_markup=menu())
+
+
+async def accept_password(update, context, password):
+    data = context.user_data
+    data["accounts"].append((data.pop("pending_nick"), password))
+    await launch_accounts(update, context)
+
+
+async def launch_accounts(update, context):
+    data = context.user_data
+    if running(context) or not 1 <= data["count"] <= max_bots():
+        data.clear()
+        await show_screen(update, "Запуск недоступен. Проверьте лимит и остановите текущие процессы.", reply_markup=menu())
+        return
+    use_proxy = proxy_enabled()
+    proxy = proxy_address() if use_proxy else None
+    if use_proxy and not proxy:
+        data.clear()
+        await show_screen(update, "Прокси включён, но адрес не задан корректно. Проверьте настройки.", reply_markup=menu())
+        return
+    entries = bots(context)
+    stop_messages(context.bot_data)
+    entries.clear()
+    context.bot_data["batch"] = secrets.token_hex(4)
+    accounts = data.pop("accounts")
+    count, ip, port, mode = data["count"], data["ip"], data["port"], data["mode"]
+    tutorial = mode == "auto" and load_settings().get("tutorial") is True
+    data.clear()
+    shared = context.bot_data
+    shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
+    await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
+    progress = await update.effective_chat.send_message(
+        "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)
+    )
+    shared["launch_task"] = asyncio.create_task(
+        run_batch(shared, accounts, ip, port, mode, progress, proxy, tutorial)
+    )
+    endpoint = os.environ.get("BOT_AUTOTEXT_TEST_ENDPOINT")
+    texts, interval = message_options()
+    if mode == "auto" and auto_messages_enabled() and texts and endpoint == f"{ip}:{port}":
+        shared["message_bot"] = "auto"
+        shared["message_task"] = asyncio.create_task(periodic_auto_messages(shared, texts, interval, endpoint))
+
+
+async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tutorial=False):
+    entries = shared["bots"]
+    previous = progress.text
+
+    async def publish(header="Поочерёдный запуск"):
+        nonlocal previous
+        text = "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
+        if text != previous:
+            try:
+                await progress.edit_text(text)
+                previous = text
+            except TelegramError:
+                pass
+
+    try:
+        for number, (nick, password) in enumerate(accounts, 1):
+            if shared["stop_launch"]:
+                break
+            snapshot = resource_snapshot(shared)
+            if snapshot is not None and snapshot[-1] == 0:
+                await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва")
+                return
+            if proxy:
+                await publish(f"Проверка SOCKS5 перед ботом #{number}")
+                results = await asyncio.to_thread(configured_test, proxy)
+                if shared["stop_launch"]:
+                    break
+                if len(results) != 4 or not all(line.startswith("✅") for line in results):
+                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку")
+                    return
+            await publish(f"Подключение бота #{number} из {len(accounts)}")
+            if shared["stop_launch"]:
+                break
+            shared["batch_attempted"] = number
+            try:
+                process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial)
+            except Exception as exc:
+                logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
+            else:
+                entry = {"process": process, "status": status, "nick": nick,
+                         "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial}
+                entries[number] = entry
+                deadline = asyncio.get_running_loop().time() + 60
+                while not shared["stop_launch"] and process.poll() is None:
+                    await publish(f"Подключение бота #{number} из {len(accounts)}")
+                    state = read_state(entry)
+                    if state in ("authenticated", "submitted"):
+                        break
+                    if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
+                                 "connection_failed", "disconnected", "stopped", "handshake_timeout",
+                                 "connection_rejected", "transport_error", "server_timeout"):
+                        await stop_process(entry)
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        entry["launch_timeout"] = True
+                        await stop_process(entry)
+                        break
+                    await asyncio.sleep(1)
+            if not shared["stop_launch"] and number < len(accounts):
+                deadline = asyncio.get_running_loop().time() + 10
+                while not shared["stop_launch"]:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    await publish(f"Следующий бот #{number + 1} через {math.ceil(remaining)} сек.")
+                    await asyncio.sleep(min(1, max(0, deadline - asyncio.get_running_loop().time())))
+        await publish("Запуск остановлен" if shared["stop_launch"] else "Очередь запуска завершена")
+    except Exception as exc:
+        logging.getLogger(__name__).error("Batch launch failed: %s", type(exc).__name__)
+        await publish("Ошибка очереди запуска")
+    finally:
+        accounts.clear()
+
+
+async def cancel_launch(shared):
+    shared["stop_launch"] = True
+    task = shared.get("launch_task")
+    if task is not None and not task.done():
+        await task
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, page=0) -> None:
+    if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
+        return
+    entries = bots(context)
+    if context.args:
+        entry = selected_bot(context, context.args)
+        if entry is None:
+            await show_screen(update, "Укажите номер бота из /status.", reply_markup=menu())
+            return
+        number = next(number for number, item in entries.items() if item is entry)
+        await show_screen(update, format_private_status(number, entry), parse_mode="HTML", reply_markup=bot_keyboard(context, number, entry))
+        return
+    shared = context.bot_data
+    if not entries and not shared.get("batch_total"):
+        await show_screen(update, "RakBot не запущен. /start — подключение.", reply_markup=menu())
+        return
+    items = list(entries.items())
+    last_page = max(0, (len(items) - 1) // 20)
+    page = min(max(0, page), last_page)
+    rows = []
+    for number, entry in items[page * 20:(page + 1) * 20]:
+        snapshot = read_state_info(entry)
+        icon = "🔴" if entry["process"].poll() is not None else "🟢" if world_evidence(snapshot) or snapshot.get("state") == "authenticated" else "🟡"
+        rows.append([(f"{icon} #{number} — {entry['nick']}", f"b:{shared['batch']}:{number}:status")])
+    navigation = []
+    if page:
+        navigation.append(("◀", f"status:page:{page - 1}"))
+    if page < last_page:
+        navigation.append(("▶", f"status:page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([("🔄 Обновить", f"status:page:{page}"), ("↩ Меню", "menu")])
+    body = "📊 Статус ботов\n\n🌐 Подключения\n" + batch_summary(shared) + "\n\n📈 Ресурсы\n" + resource_summary(shared) + memory_summary(shared) + "\n\nВыберите бота для просмотра аккаунта и обучения."
+    if last_page:
+        body += f"\nСтраница {page + 1}/{last_page + 1}"
+    await show_screen(update, body, reply_markup=keyboard(rows))
+
+
+def bot_keyboard(context, number, entry):
+    prefix = f"{context.bot_data['batch']}:{number}"
+    rows = [[("🔄 Обновить", f"b:{prefix}:status"), ("📋 Логи", f"b:{prefix}:logs")],
+            [("🎮 Управление", f"b:{prefix}:control")]]
+    if entry.get("tutorial_enabled"):
+        rows.append([("📋 Этапы обучения", f"b:{prefix}:tutorial")])
+    if entry["process"].poll() is None:
+        active = context.bot_data.get("message_bot") == number and message_running(context.bot_data)
+        rows.append([(("⏹ Стоп автотекста" if active else "▶ Автотекст"), f"b:{prefix}:autotext")])
+        rows.append([("⏹ Остановить", f"b:{prefix}:stop")])
+        options = read_status(entry).get("spawn_options")
+        if isinstance(options, list):
+            for item in options:
+                if type(item) is int and 0 <= item <= 999999999:
+                    rows.append([(f"Спавн {item}", f"b:{prefix}:spawn:{item}")])
+    rows.append([("↩ Все боты", "status"), ("↩ Меню", "menu")])
+    return keyboard(rows)
+
+
+def format_private_status(number, entry):
+    headings = ("🤖 Бот #", "🌐 Подключение", "📚 Дядя Слава", "👤 Персонаж")
+    text = "\n".join(f"<b>{escape(line)}</b>" if line.startswith(headings) else escape(line)
+                     for line in format_status(number, entry).splitlines())
+    try:
+        account = json.loads(entry["status"].with_name("account.json").read_text())
+        password = account.get("password")
+        if account.get("nick") != entry["nick"] or not isinstance(password, str) or not password:
+            raise ValueError()
+    except (OSError, ValueError, AttributeError):
+        password_line = "Пароль: недоступен"
+    else:
+        password_line = 'Пароль: "<tg-spoiler>' + escape(password) + '</tg-spoiler>"'
+    return text.replace("\n<b>🌐 Подключение</b>", "\n" + password_line + "\n\n<b>🌐 Подключение</b>", 1)
+
+
+def world_evidence(details):
+    if details.get("state") not in ("authenticated", "submitted"):
+        return False
+    if "in_world" in details:
+        return details["in_world"] is True
+    # Compatibility with snapshots from workers started before this update.
+    return details.get("position") is not None and (
+        bool(details.get("tutorial_task")) or
+        any(isinstance(line, str) and line.startswith("Задание: ") for line in (details.get("screen_text") or []))
+    )
+
+
+def tutorial_summary(details, enabled):
+    state = details.get("tutorial")
+    task = details.get("tutorial_task")
+    labels = {
+        "waiting_quest": "⏳ Ожидание задания",
+        "waiting_checkpoint": "⏳ Поиск точки задания",
+        "walk_started": "🚶 Движение запрошено",
+        "interaction_requested": "⏳ Взаимодействие передано движку; ждём диалог NPC",
+        "interaction_failed": "⚠️ Ошибка вызова взаимодействия",
+        "npc_answered": "💬 Ответ NPC отправлен",
+        "kiosk_pickup_requested": "⏳ Взаимодействие с киоском; ждём меню еды",
+        "kiosk_pickup_failed": "⚠️ Ошибка взаимодействия с киоском",
+        "kiosk_menu_open": "🍔 Получено меню еды; требуется выбор",
+        "walk_failed": "⚠️ Ошибка запуска движения",
+        "manual_stage": "✋ Требуется ручное действие",
+        "skip_attempted": "⏳ Запрошен пропуск обучения",
+        "confirmation_sent": "💬 Подтверждение пропуска отправлено",
+        "confirmation_failed": "⚠️ Ошибка подтверждения пропуска",
+        "skip_error": "⚠️ Ошибка пропуска",
+        "waiting_button": "⏳ Ожидание кнопки пропуска",
+    }
+    character = details.get("character") or {}
+    if state == "walk_started":
+        action = ("🚶 Движется к цели" if character.get("target") is not None else
+                  "⏳ Движение остановилось, ждём игровое событие")
+    else:
+        action = labels.get(state, "⏳ Ожидание данных" if enabled else "Автопрохождение выключено")
+    lines = ["📚 Дядя Слава", "Автопрохождение: " + ("включено" if enabled else "выключено")]
+    if task:
+        lines.append("Задание: " + str(task)[:300])
+    lines.append("Этап: " + action)
+    trace = details.get("tutorial_trace") or []
+    if enabled and trace:
+        lines.append("Последнее событие: " + " ".join(str(trace[-1]).split())[:250])
+    return "\n".join(lines)
+
+
+def format_status(number, entry):
+    process = entry["process"]
+    details = read_status(entry)
+    state = details.get("state", "connecting")
+    alive = process.poll() is None
+    in_world = alive and world_evidence(details)
+    labels = {
+        "connecting": "Устанавливается соединение",
+        "idle": "Ожидается авторизация",
+        "registering": "Регистрация персонажа",
+        "logging_in": "Авторизация",
+        "authenticated": "Вход подтверждён протоколом",
+        "submitted": "Регистрация отправлена",
+        "closed": "Диалог авторизации закрыт",
+        "timeout": "Тайм-аут авторизации",
+        "connection_failed": "Не удалось подключиться",
+        "handshake_timeout": "Тайм-аут рукопожатия",
+        "connection_rejected": "Соединение отклонено",
+        "transport_error": "Ошибка сетевого транспорта",
+        "server_timeout": "Сервер перестал присылать пакеты",
+        "disconnected": "Соединение потеряно",
+        "stopped": "Остановлен",
+        "error": "Ошибка движка",
+        "registration_required": "Требуется регистрация",
+        "nickname_taken": "Ник уже занят",
+    }
+    if not alive:
+        heading = f"🔴 Процесс завершён (код {process.returncode})"
+    elif in_world:
+        heading = "🟢 В игре — получены координаты и игровые задания"
+    elif state == "authenticated":
+        heading = "🟢 Авторизован — ожидаются игровые данные"
+    elif state in ("idle", "registering", "logging_in", "submitted"):
+        heading = "🟡 Соединение установлено — ожидание игровых данных"
+    elif state in ("connecting",):
+        heading = "🟡 Подключение"
+    else:
+        heading = "🔴 " + labels.get(state, "Неизвестное состояние")
+    route = "SOCKS5" if entry.get("proxy") else "напрямую"
+    lines = [f"🤖 Бот #{number}", f"Ник: {entry['nick']}", f"Сервер: {entry['endpoint']}",
+             "🌐 Подключение", heading, "Транспорт: " + route,
+             "Авторизация: " + labels.get(state, "Неизвестное состояние")]
+    if state == "submitted" and in_world:
+        lines[-1] += " (игровые данные уже получены)"
+    if details.get("spawn_queued") and not in_world:
+        lines.append("Запрос спавна передан движку")
+    if details.get("spawn_options") is not None:
+        lines.append("Выбор спавна: " + json.dumps(details["spawn_options"], ensure_ascii=False)[:500])
+    failure = details.get("failure")
+    if isinstance(failure, dict):
+        lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
+    if entry.get("launch_timeout"):
+        lines.append("Превышено время ожидания входа (60 сек.)")
+    lines.extend(["", tutorial_summary(details, entry.get("tutorial_enabled"))])
+    character = details.get("character") or {}
+    coords = character.get("position") or details.get("position")
+    if character or coords is not None:
+        lines.extend(["", "👤 Персонаж"])
+        if isinstance(coords, list) and len(coords) == 3 and all(isinstance(v, (int, float)) for v in coords):
+            lines.append("Позиция: " + ", ".join(f"{v:.2f}" for v in coords))
+        if character.get("health") is not None:
+            lines.append(f"Здоровье: {character['health']}")
+        if character.get("money") is not None:
+            lines.append(f"Баланс: {character['money']}")
+    if alive:
+        rss = process_rss_kib(process.pid)
+        if rss is not None:
+            lines.extend(["", f"📈 RAM (RSS): {rss / 1024:.1f} МиБ"])
+    return "\n".join(lines)
+
+
+def read_state_info(entry):
+    path = entry["status"].with_name("state.json")
+    if not path.is_file():
+        path = entry["status"]
+    try:
+        info = path.stat()
+        stamp = (path, info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
+        return {"state": "connecting"}
+    cached = entry.get("state_cache")
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            return {"state": "connecting"}
+    except (OSError, ValueError, AttributeError):
+        return {"state": "connecting"}
+    if "in_world" not in state and path.name == "state.json" and state.get("state") in ("submitted", "authenticated"):
+        details = read_status(entry)
+        state["in_world"] = world_evidence(details)
+        # Legacy worker snapshots can change without rewriting state.json.
+        return state
+    entry["state_cache"] = (stamp, state)
+    return state
+
+
+def read_state(entry):
+    return read_state_info(entry).get("state", "connecting")
+
+
+def read_status(entry):
+    try:
+        return json.loads(entry["status"].read_text())
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+async def logs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    entry = selected_bot(context, context.args)
+    if entry is None:
+        await show_screen(update, "Укажите /logs НОМЕР_БОТА. Номера доступны в /status.")
+        return
+    events = read_status(entry).get("events", [])
+    number = next(number for number, item in bots(context).items() if item is entry)
+    await show_long_screen(update, f"📋 Логи — #{number} {entry['nick']}", "\n".join(events) if events else "Событий пока нет.", bot_keyboard(context, number, entry))
+
+
+async def spawn_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    args = context.args
+    entry = selected_bot(context, args[:-1]) if args else None
+    if entry is None or entry["process"].poll() is not None:
+        await show_screen(update, "Укажите /spawn НОМЕР_БОТА ID. Номера доступны в /status.")
+        return
+    options = read_status(entry).get("spawn_options")
+    if not isinstance(options, list):
+        await show_screen(update, "Сервер пока не прислал меню выбора спавна.")
+        return
+    ids = [item for item in options if type(item) is int]
+    if not re.fullmatch(r"[0-9]{1,9}", args[-1]) or int(args[-1]) not in ids:
+        await show_screen(update, "Используйте /spawn НОМЕР_БОТА ID из числовых вариантов меню. /status — посмотреть меню.")
+        return
+    path = entry["status"].with_name("spawn_request.json")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"id": int(args[-1])}))
+    tmp.replace(path)
+    number = next(number for number, item in bots(context).items() if item is entry)
+    await show_screen(update, "Выбор передан движку.", reply_markup=bot_keyboard(context, number, entry))
+
+
+async def stop_process(data):
+    process = data.get("process")
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            await asyncio.to_thread(process.wait, 5)
+        except TimeoutExpired:
+            process.kill()
+            await asyncio.to_thread(process.wait)
+
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    entries = bots(context)
+    if context.args:
+        entry = selected_bot(context, context.args)
+        if entry is None:
+            await show_screen(update, "Укажите номер бота из /status.")
+            return
+        if context.bot_data.get("message_bot") in entries and entries[context.bot_data["message_bot"]] is entry:
+            stop_messages(context.bot_data)
+        await stop_process(entry)
+        number = next(number for number, item in entries.items() if item is entry)
+        await show_screen(update, f"⏹ Бот #{number} — {entry['nick']} остановлен.", reply_markup=bot_keyboard(context, number, entry))
+        return
+    stop_messages(context.bot_data)
+    await cancel_launch(context.bot_data)
+    await asyncio.gather(*(stop_process(entry) for entry in entries.values()))
+    context.user_data.pop("step", None)
+    await show_screen(update, "Все RakBot остановлены.", reply_markup=menu())
+
+
+def control_keyboard(prefix):
+    return keyboard([
+        [("📝 Текст", f"b:{prefix}:text"), ("🔘 Кнопки", f"b:{prefix}:buttons")],
+        [("💬 Чат / команды", f"b:{prefix}:chat"), ("🚶 Ходьба", f"b:{prefix}:walk")],
+        [("🛑 Стоп движения", f"b:{prefix}:halt"), ("📍 Координаты", f"b:{prefix}:coords")],
+        [("📋 Диалоги", f"b:{prefix}:dialog"), ("👤 Персонаж", f"b:{prefix}:character")],
+        [("👥 Игроки", f"b:{prefix}:players"), ("🎒 Инвентарь", f"b:{prefix}:inventory")],
+        [("🔧 Интерфейсы", f"b:{prefix}:interfaces")],
+        [("↩ К боту", f"b:{prefix}:status"), ("↩ Меню", "menu")],
+    ])
+
+
+async def queue_control(update, context, entry, number, action, value=None, dialog=None, snapshot=None):
+    prefix = f"{context.bot_data['batch']}:{number}"
+    markup = control_keyboard(prefix)
+    if entry["process"].poll() is not None:
+        await show_screen(update, "Процесс не работает.", reply_markup=markup)
+        return
+    path = entry["status"].with_name("control_request.json")
+    if path.exists():
+        await show_screen(update, "Предыдущее действие ещё ожидает обработки.", reply_markup=markup)
+        return
+    job = {"action": action, "value": value, "time": time.time()}
+    if dialog:
+        job.update(dialog_id=dialog.get("dialog_id"), dialog_updated=dialog.get("updated_at"))
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(job, ensure_ascii=False))
+        tmp.replace(path)
+    except OSError:
+        await show_screen(update, "Не удалось записать запрос движку.", reply_markup=markup)
+        return
+    body = "Действие поставлено в очередь. Результат — в логах или разделе управления."
+    if snapshot is not None:
+        body += "\n\nПоследние полученные данные:\n" + str(snapshot)[:1800]
+    await show_screen(update, body, reply_markup=markup)
+
+
+async def receive_control(update, context, value):
+    data = context.user_data
+    number, action = data.get("control_number"), data.get("control_action")
+    entry = selected_bot(context, [number]) if isinstance(number, str) else None
+    if entry is None or data.get("control_batch") != context.bot_data.get("batch"):
+        data.clear()
+        await show_screen(update, "Выбор устарел.", reply_markup=menu())
+        return
+    dialog = data.get("control_dialog")
+    try:
+        if action == "walk":
+            parts = value.replace(",", " ").split()
+            if len(parts) != 3:
+                raise ValueError()
+            value = [float(part) for part in parts]
+            if not all(math.isfinite(part) for part in value):
+                raise ValueError()
+        elif action == "chat":
+            if value.startswith(">"):
+                value = value[1:].strip()
+            if not value or len(value.encode("utf-8")) > 240:
+                raise ValueError()
+        elif action == "dialog":
+            if value.casefold() == "закрыть":
+                value = -1
+            elif re.fullmatch(r"[1-9][0-9]{0,3}", value):
+                value = int(value) - 1
+            else:
+                raise ValueError()
+        elif action == "buttons":
+            match = re.fullmatch(r"(npc|textdraw)\s+([0-9]{1,9})", value, re.IGNORECASE)
+            if not match:
+                raise ValueError()
+            action, value = match[1].lower(), int(match[2])
+        else:
+            raise ValueError()
+    except ValueError:
+        await show_screen(update, "Некорректный ввод. Повторите или вернитесь в меню.")
+        return
+    data.clear()
+    await queue_control(update, context, entry, number, action, value, dialog)
+
+
+async def show_control(update, context, number, action):
+    entry = selected_bot(context, [number])
+    if entry is None:
+        await show_screen(update, "Бот не найден.", reply_markup=menu())
+        return
+    prefix = f"{context.bot_data['batch']}:{number}"
+    markup = control_keyboard(prefix)
+    title = f"Бот #{number} — {entry['nick']}"
+    if context.user_data.get("step") == "control_input":
+        context.user_data.clear()
+    details = read_status(entry)
+    result = details.get("control_result")
+    character = details.get("character") or {}
+    if action == "control":
+        await show_screen(update, title + "\nВыберите действие:" + (f"\nПоследний результат: {result}" if result else ""), reply_markup=markup)
+        return
+    if action in ("halt", "players", "inventory"):
+        snapshot = details.get("inventory" if action == "inventory" else "players_view") if action != "halt" else None
+        await queue_control(update, context, entry, number, action, snapshot=snapshot)
+        return
+    if action in ("coords", "character"):
+        if action == "coords":
+            values = {"Позиция движка": character.get("position"), "Позиция от сервера": details.get("position"),
+                      "Цель движения": character.get("target"), "Контрольная точка (x,y,z,радиус)": details.get("checkpoint"),
+                      "Race checkpoint": details.get("race_checkpoint"),
+                      "Метки карты": details.get("map_icons"),
+                      "Ближайшие 3D-надписи": details.get("nearby_labels"),
+                      "Проверка pickup (ok/error, всего, до 25 м)": details.get("pickup_scan"),
+                      "Ближайшие pickup (до 25 м)": details.get("nearby_pickups"),
+                      "Режим синхронизации": character.get("sync"),
+                      "Управление заблокировано": details.get("frozen"),
+                      "Диагностика взаимодействия": details.get("tutorial_interaction_check"),
+                      "Транспорт обучения (UTC)": details.get("tutorial_transport")}
+        else:
+            values = {"ID": character.get("id"), "Здоровье": character.get("health"),
+                      "Броня": character.get("armour"), "Баланс": character.get("money"),
+                      "Скин": character.get("skin"), "Интерьер": character.get("interior"),
+                      "Состояние": character.get("sync"), "Управление заблокировано": details.get("frozen")}
+        body = "\n".join(f"{key}: {value if value is not None else 'нет данных'}" for key, value in values.items())
+        await show_long_screen(update, title, body, markup)
+        return
+    if action in ("chat", "walk", "dialog", "buttons"):
+        if entry["process"].poll() is not None:
+            await show_screen(update, "Процесс не работает.", reply_markup=markup)
+            return
+        dialog = character.get("dialog") if action == "dialog" else None
+        if action == "dialog":
+            if not dialog or dialog.get("dialog_id") in (None, -1, 65535):
+                await show_screen(update, "Движок не видит открытого диалога.", reply_markup=markup)
+                return
+            prompt = (f"{dialog.get('dialog_title', '')}\n{dialog.get('dialog_info', '')}\n"
+                      f"Кнопки: {dialog.get('dialog_button1', '')} / {dialog.get('dialog_button2', '')}\n"
+                      "Введите номер строки с 1 (для простого диалога — 1), или «закрыть».")
+        elif action == "chat":
+            prompt = "Введите сообщение. Для игровой команды поставьте > перед ней, например > /help. Команды Telegram без > не передаются в игру."
+        elif action == "walk":
+            prompt = "Введите X Y Z через пробел, например 2742.06 -2445.18 21.81."
+        else:
+            offered = details.get("screen_buttons") or []
+            prompt = "\n".join(map(str, offered))[:2200] + "\nДля выбора введите NPC ID или TextDraw ID (например NPC 12). Поддерживаются только эти два типа."
+        context.user_data.clear()
+        context.user_data.update(step="control_input", control_number=number,
+                                 control_batch=context.bot_data["batch"], control_action=action,
+                                 control_dialog=dialog)
+        await show_screen(update, title + "\n" + prompt[:2700], reply_markup=markup)
+        return
+    key, heading = {
+        "text": ("screen_text", "Последний полученный текст (включая историю)"),
+        "buttons": ("screen_buttons", "Последние распознанные кнопки (актуальность не гарантирована)"),
+        "interfaces": ("interface_events", "Последние входящие интерфейсы (UTC, известные события и структура неизвестных)"),
+    }[action]
+    values = details.get(key)
+    if action == "interfaces" and isinstance(values, list):
+        unknown = details.get("interaction_events") or []
+        values = [
+            f"{event['time']} UTC | ID {event['id']} | {event['name']}\n{event['json']}"
+            for event in values
+        ]
+        values.append("Неизвестные интерфейсы при первом задании:\n" + ("\n\n".join(
+            f"{event['time']} UTC | ID {event['id']}\n{event['json']}" for event in unknown
+        ) if unknown else "не обнаружены"))
+        rpc = details.get("unknown_rpcs")
+        if rpc is not None:
+            values.append("Нераспознанные входящие RPC (ID, размер, количество, последнее время UTC):\n" + ("\n".join(
+                f"{item['id']} | {item['bytes']} байт | {item['count']} | {item['last']}" for item in rpc
+            ) if rpc else "не обнаружены"))
+    if values is None:
+        body = "Данные пока не получены. Перезапустите игровой процесс после обновления."
+    elif not values:
+        body = "Движок пока не получил соответствующих элементов."
+    else:
+        body = "\n\n".join(str(value) for value in values)
+    await show_long_screen(update, title + "\n" + heading, body, markup)
+
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
+        await query.answer("Нет доступа.")
+        return
+    action = query.data
+    if not isinstance(action, str):
+        await query.answer("Кнопка устарела. Отправьте /start.", show_alert=True)
+        return
+    logging.getLogger(__name__).info("Telegram callback received")
+    if action.startswith("count:") and context.user_data.get("step") != "count":
+        await query.answer("Выбор устарел. Откройте /start.", show_alert=True)
+        return
+    if action == "saved" and context.user_data.get("step") != "password":
+        await query.answer("Кнопка устарела. Откройте /start.", show_alert=True)
+        return
+    try:
+        await query.answer()
+    except TelegramError:
+        logging.getLogger(__name__).warning("Could not acknowledge Telegram callback")
+    context.args = []
+    if action == "menu":
+        await start(update, context)
+    elif action in ("mode:existing", "mode:auto"):
+        await begin_mode(update, context, action.split(":")[1])
+    elif action.startswith("count:"):
+        await set_count(update, context, action.split(":", 1)[1])
+    elif action == "saved":
+        data = context.user_data
+        if data.get("step") == "password" and rakbot.profile_path(data["ip"], data["port"], data["pending_nick"]).is_file():
+            await accept_password(update, context, None)
+    elif action in ("settings", "settings:proxy", "settings:tutorial"):
+        await show_settings(update, context, toggle=(action == "settings:proxy"), tutorial_toggle=(action == "settings:tutorial"))
+    elif action == "settings:proxy_address":
+        context.user_data.clear()
+        context.user_data["step"] = "proxy_address"
+        await show_screen(update, "Введите адрес своего или доверенного SOCKS5-прокси: IP:порт либо socks5://логин:пароль@IP:порт. Для удаления — «Очистить». Telegram не является защищённым хранилищем паролей.", reply_markup=keyboard([[("↩ Назад", "settings")]]))
+    elif action in ("settings:proxy_check", "settings:proxy_local"):
+        context.user_data.clear()
+        if context.bot_data.get("proxy_check_running"):
+            await show_screen(update, "Проверка уже выполняется.", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
+            return
+        local = action == "settings:proxy_local"
+        proxy = proxy_address() if not local else None
+        if not local and not proxy:
+            await show_screen(update, "Адрес не задан. Укажите доверенный прокси или выберите «Тестовый прокси».", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
+            return
+        context.bot_data["proxy_check_running"] = True
+        try:
+            title = "🧪 Локальный тест SOCKS5" if local else "🔍 Проверка SOCKS5"
+            result = await asyncio.to_thread(local_test) if local else await asyncio.to_thread(configured_test, proxy)
+            note = ("Только localhost; внешний IP не меняется." if local else
+                    "Один DNS-запрос через UDP. Совместимость с игровым сервером не проверяется.")
+            await show_screen(update, title + "\n\n" + "\n".join(result) + "\n\n" + note,
+                                           reply_markup=keyboard([[("↩ Настройки", "settings")]]))
+        except OSError:
+            await show_screen(update, "Не удалось запустить сетевой тест.", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
+        finally:
+            context.bot_data.pop("proxy_check_running", None)
+    elif action in ("settings:texts", "settings:text_list", "settings:text_interval", "settings:text_stop", "settings:text_auto"):
+        await show_message_settings(update, context, action)
+    elif action == "resources":
+        await show_screen(update, "Ресурсы хостинга\n\n" + resource_summary(context.bot_data) + memory_summary(context.bot_data), reply_markup=menu())
+    elif action == "status":
+        await status_command(update, context)
+    elif re.fullmatch(r"status:page:[0-9]{1,9}", action):
+        await status_command(update, context, page=int(action.rsplit(":", 1)[1]))
+    elif action == "stop":
+        await stop_command(update, context)
+    elif action.startswith("b:"):
+        parts = action.split(":")
+        if len(parts) not in (4, 5) or parts[1] != context.bot_data.get("batch"):
+            await show_screen(update, "Эти кнопки устарели. Откройте статус заново.", reply_markup=menu())
+            return
+        context.args = [parts[2]]
+        handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
+        if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "halt", "coords", "character", "players", "inventory", "dialog") and len(parts) == 4:
+            await show_control(update, context, parts[2], parts[3])
+        elif parts[3] == "tutorial" and len(parts) == 4:
+            entry = selected_bot(context, context.args)
+            if entry is None:
+                await show_screen(update, "Бот не найден.", reply_markup=menu())
+                return
+            trace = read_status(entry).get("tutorial_trace") or []
+            body = "\n".join(str(line) for line in trace) or "Этапы пока не получены."
+            await show_long_screen(update, "📋 Дядя Слава — этапы", body, bot_keyboard(context, int(parts[2]), entry))
+        elif parts[3] == "autotext" and len(parts) == 4:
+            await toggle_messages(update, context, parts[2])
+        elif handler and len(parts) == 4:
+            await handler(update, context)
+        elif parts[3] == "spawn" and len(parts) == 5:
+            context.args.append(parts[4])
+            await spawn_command(update, context)
+
+
+async def error_handler(update, context):
+    # Do not log raw updates or exception messages: they may contain passwords or tokens.
+    logging.getLogger(__name__).error("Telegram handler failed: %s", type(context.error).__name__)
+    if isinstance(update, Update) and update.callback_query and update.effective_chat and allowed(update):
+        try:
+            await update.effective_chat.send_message("Не удалось выполнить действие. Откройте /start и попробуйте снова.")
+        except TelegramError:
+            pass
+
+
+async def shutdown(app):
+    stop_messages(app.bot_data)
+    await cancel_launch(app.bot_data)
+    await asyncio.gather(*(stop_process(entry) for entry in app.bot_data.get("bots", {}).values()))
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    int(os.environ["BOT_OWNER_ID"])
+    max_bots()
+    app = Application.builder().token(os.environ["BOT_TOKEN"]).post_stop(shutdown).build()
+    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("status", status_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("stop", stop_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("logs", logs_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("spawn", spawn_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, receive_text))
+    app.add_error_handler(error_handler)
+    app.run_polling(allowed_updates=["message", "callback_query"])
+
+
+if __name__ == "__main__":
+    main()
