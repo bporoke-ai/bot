@@ -233,14 +233,36 @@ def worker(profile, mode, tutorial=False, stats=False):
     players_view = None
     control_result = None
     character = None
-    # /mm-статистика: первая строка ответа (диалог или чат) = ID аккаунта
-    mm = {"enabled": stats, "ready_at": None, "sent_at": None, "sent": 0, "line": None}
-    mm_command = "/mm-статистика"
+    # Номер аккаунта: /mm -> «Меню игрока» -> «Статистика» -> строка «№ аккаунта: N»
+    mm = {"enabled": stats, "ready_at": None, "sent_at": None, "sent": 0, "attempts": 0,
+          "stage": None, "select_row": None, "account_id": None, "line": None}
+    mm_command = "/mm"
+    mm_max_attempts = 4
+    mm_retry_after = 12.0
+    color_re = re.compile(r"\{[0-9A-Fa-f]{6,8}\}")
+    account_re = re.compile(r"(?:№|N[o°]?\.?|Номер)\s*аккаунта[\s:：\-]*([0-9]{1,12})", re.IGNORECASE)
 
-    def mm_first_line(text):
-        for line in re.sub(r"\{[0-9A-Fa-f]{6}\}", "", str(text or "")).splitlines():
-            if line.strip():
-                return line.strip()[:200]
+    def mm_scan(text):
+        """Найти «№ аккаунта: N» в сыром тексте (до clean(), чтобы пароль не маскировал число)."""
+        if not mm["enabled"] or mm["account_id"] is not None or not text:
+            return
+        plain = color_re.sub("", str(text))
+        found = account_re.search(plain)
+        if found:
+            mm["account_id"] = int(found.group(1))
+            mm["line"] = next((ln.strip()[:200] for ln in plain.splitlines() if found.group(0) in ln), found.group(0))
+            mm["stage"] = "done"
+
+    def mm_menu_row(style, info):
+        """Индекс строки «Статистика» в списке «Меню игрока» (как её считает движок) или None."""
+        rows = str(info or "").replace("\r\n", "\n").split("\n")
+        while rows and rows[-1] == "":
+            rows.pop()
+        if style == 5:
+            rows = rows[1:]
+        for index, row in enumerate(rows):
+            if "статистик" in color_re.sub("", row).casefold():
+                return index
         return None
 
     def clean(value):
@@ -272,9 +294,8 @@ def worker(profile, mode, tutorial=False, stats=False):
     @emitter.on("onShowChat", sync=True)
     def on_chat(api, message):
         with lock:
+            mm_scan(message)
             recent_text.append("Чат: " + clean(message))
-            if mm["sent_at"] is not None and mm["line"] is None and time.monotonic() - mm["sent_at"] < 15:
-                mm["line"] = mm_first_line(clean(message))
 
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
@@ -285,8 +306,16 @@ def worker(profile, mode, tutorial=False, stats=False):
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
-            if mm["sent_at"] is not None and mm["line"] is None:
-                mm["line"] = mm_first_line(clean(info))
+            if mm["enabled"] and mm["sent"] and mm["account_id"] is None:
+                mm_scan(f"{title or ''}\n{info or ''}")
+                if mm["account_id"] is None:
+                    head = color_re.sub("", str(title or "")).casefold()
+                    body = color_re.sub("", str(info or "")).casefold()
+                    if style in (2, 4, 5) and ("меню игрока" in head or "список команд" in body):
+                        row = mm_menu_row(style, info)
+                        if row is not None:
+                            mm["select_row"] = row
+                            note(f"Меню игрока получено: выбираю «Статистика» (строка {row + 1})")
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
@@ -461,6 +490,9 @@ def worker(profile, mode, tutorial=False, stats=False):
                  InterfaceID.QUEST_TASK: "Задание", InterfaceID.CINEMATIC: "Катсцена",
                  InterfaceID.DIALOG_MENU: "Диалог", InterfaceID.SHOP_FOOD: "Меню еды",
                  InterfaceID.REWARD: "Награды"}
+        if mm["enabled"] and mm["account_id"] is None and mm["sent"]:
+            with lock:
+                mm_scan(json.dumps(data, ensure_ascii=False))
         with lock:
             if (tutorial and normalize(tutorial_task) == "перекусить в уличном киоске"
                     and interface_id == InterfaceID.SHOP_FOOD and data.get("o") == 1
@@ -779,7 +811,8 @@ def worker(profile, mode, tutorial=False, stats=False):
                                     "confirmation_failed" if tutorial_confirmation_attempted else
                                     "skip_attempted" if tutorial_skip_attempted else "waiting_quest")
                                    if mode == "auto" and (tutorial or tutorial_seen) else None,
-                       "mm_line": mm["line"], "mm_sent": mm["sent"],
+                       "mm_line": mm["line"], "mm_sent": mm["sent"], "mm_account_id": mm["account_id"],
+                       "mm_stage": mm["stage"], "mm_attempts": mm["attempts"],
                        "spawn_queued": spawn_queued, "position": server_position,
                        "events": list(events),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
@@ -1012,22 +1045,47 @@ def worker(profile, mode, tutorial=False, stats=False):
                             with lock:
                                 tutorial_trace.append("Ошибка движения: " + type(exc).__name__)
                 execute_control(bot.api, auth_state)
-                if mm["enabled"] and mm["line"] is None and mm["sent"] < 2 \
+                if mm["enabled"] and mm["stage"] not in ("done", "failed") \
                         and auth_state in ("authenticated", "submitted"):
                     now = time.monotonic()
-                    if mm["ready_at"] is None:
+                    with lock:
+                        if mm["account_id"] is not None:
+                            mm["stage"] = "done"
+                            note(f"№ аккаунта получен: {mm['account_id']}")
+                    if mm["stage"] == "done":
+                        pass
+                    elif mm["ready_at"] is None:
                         mm["ready_at"] = now + 8
-                    elif now >= mm["ready_at"] and (mm["sent_at"] is None or now - mm["sent_at"] > 15):
-                        try:
-                            bot.api.sendchat(mm_command)
-                            with lock:
-                                mm["sent_at"] = now
-                                mm["sent"] += 1
-                                note("Команда /mm-статистика передана движку")
-                        except Exception as exc:
-                            with lock:
-                                note("Ошибка отправки /mm-статистика (" + type(exc).__name__ + ")")
-                                mm["sent"] = 2
+                    elif now >= mm["ready_at"]:
+                        with lock:
+                            row, mm["select_row"] = mm["select_row"], None
+                        if row is not None:
+                            try:
+                                bot.api.SendDialogResponse(r=1, l=row)
+                                mm["stage"] = "stats_requested"
+                                with lock:
+                                    note("Выбрана строка «Статистика»; ждём «№ аккаунта»")
+                            except Exception as exc:
+                                with lock:
+                                    note("Ошибка выбора «Статистика» (" + type(exc).__name__ + ")")
+                        elif mm["sent_at"] is None or now - mm["sent_at"] > mm_retry_after:
+                            if mm["attempts"] >= mm_max_attempts:
+                                mm["stage"] = "failed"
+                                with lock:
+                                    note("№ аккаунта не получен: исчерпаны попытки")
+                            else:
+                                try:
+                                    bot.api.sendchat(mm_command)
+                                    mm["attempts"] += 1
+                                    with lock:
+                                        mm["sent_at"] = now
+                                        mm["sent"] += 1
+                                        mm["stage"] = "menu_requested"
+                                        note(f"Команда {mm_command} передана движку (попытка {mm['attempts']})")
+                                except Exception as exc:
+                                    mm["stage"] = "failed"
+                                    with lock:
+                                        note("Ошибка отправки " + mm_command + " (" + type(exc).__name__ + ")")
                 api = bot.api
                 dialog = api.GetDialog()
                 character = {

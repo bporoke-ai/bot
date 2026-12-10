@@ -25,8 +25,11 @@ def allowed(update):
     return update.effective_user.id == int(os.environ["BOT_OWNER_ID"])
 
 
+DEFAULT_MAX = 3000
+
+
 def max_bots():
-    limit = int(os.environ.get("BOT_MAX", "1"))
+    limit = int(os.environ.get("BOT_MAX", str(DEFAULT_MAX)))
     if limit < 1:
         raise ValueError("BOT_MAX must be a positive integer")
     return limit
@@ -564,7 +567,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await show_screen(update, "Выберите действие:", reply_markup=menu())
 
 
-REG_MAX = 500
+REG_MAX = 3000
 
 
 async def receive_reg_endpoint(update, context, value):
@@ -585,7 +588,7 @@ async def receive_reg_endpoint(update, context, value):
 
 async def receive_reg_count(update, context, value):
     data = context.user_data
-    if not value.isascii() or not value.isdecimal() or len(value) > 3 or not 1 <= int(value) <= REG_MAX:
+    if not value.isascii() or not value.isdecimal() or len(value) > len(str(REG_MAX)) or not 1 <= int(value) <= REG_MAX:
         await show_screen(update, f"Введите целое число от 1 до {REG_MAX}:")
         return
     data["count"] = int(value)
@@ -626,7 +629,7 @@ async def launch_accounts(update, context):
     data.clear()
     shared = context.bot_data
     shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
-    shared["reg"] = ({"ip": ip, "port": port, "total": count, "created": 0, "failed": 0, "current": "—",
+    shared["reg"] = ({"ip": ip, "port": port, "total": count, "created": 0, "with_id": 0, "failed": 0, "current": "—",
                       "started": time.strftime("%d.%m.%Y %H:%M:%S")} if register else None)
     await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
     progress = await update.effective_chat.send_message(
@@ -645,32 +648,33 @@ async def launch_accounts(update, context):
 
 
 async def record_registration(shared, entry, reg, nick, password, ip, port, publish):
-    """Дождаться ответа /mm-статистика (до 40 с), записать аккаунт в JSON, отключить клиента."""
+    """Дождаться, пока бот сам выполнит /mm → «Статистика» и получит «№ аккаунта»,
+    записать аккаунт в JSON и отключить клиента."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 40
+    deadline = loop.time() + 90
     details = {}
     while True:
         details = read_status(entry)
-        if details.get("mm_line") or entry["process"].poll() is not None or loop.time() >= deadline \
+        if details.get("mm_account_id") is not None or details.get("mm_stage") in ("done", "failed") \
+                or entry["process"].poll() is not None or loop.time() >= deadline \
                 or shared["stop_launch"]:
             break
-        await publish(f"Ждём ответ /mm-статистика для {nick}")
+        await publish(f"Ждём № аккаунта для {nick} (/mm → Статистика, попытка {details.get('mm_attempts') or 0})")
         await asyncio.sleep(1)
+    account_id = details.get("mm_account_id")
     mm_line = details.get("mm_line")
-    match = re.search(r"\d+", mm_line or "")
-    if match:
-        account_id, source = int(match.group()), "mm-статистика"
-    else:
-        account_id = (details.get("character") or {}).get("id")
-        source = "game" if account_id is not None else None
+    source = "mm-статистика" if account_id is not None else None
+    player_id = (details.get("character") or {}).get("id")
     if password is None:
         try:
             password = json.loads(rakbot.profile_path(ip, port, nick).read_text())["password"]
         except (OSError, ValueError, KeyError):
             return False
     registry.add(nick, password, account_id, ip, port, read_state(entry),
-                 time.strftime("%d.%m.%Y %H:%M:%S"), mm_line, source)
+                 time.strftime("%d.%m.%Y %H:%M:%S"), mm_line, source, player_id)
     reg["created"] += 1
+    if account_id is not None:
+        reg["with_id"] += 1
     await stop_process(entry)
     return True
 
@@ -679,6 +683,7 @@ def reg_summary(reg):
     return (
         f"Сервер: {reg['ip']}:{reg['port']}\n"
         f"Создано аккаунтов: {reg['created']}/{reg['total']}\n"
+        f"С № аккаунта: {reg['with_id']}\n"
         f"Не удалось: {reg['failed']}\n"
         f"Сейчас регистрируется: {reg['current']}\n"
         f"Записей в JSON: {registry.count()}\n"
