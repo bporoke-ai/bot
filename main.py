@@ -631,7 +631,8 @@ async def launch_accounts(update, context):
     await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
     progress = await update.effective_chat.send_message(
         "📝 Регистрация\n\nПодготовка запуска\n\n" + reg_summary(shared["reg"]) if register else
-        "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)
+        "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared),
+        reply_markup=keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if register else None,
     )
     shared["launch_task"] = asyncio.create_task(
         run_batch(shared, accounts, ip, port, mode, progress, proxy, tutorial)
@@ -643,14 +644,15 @@ async def launch_accounts(update, context):
         shared["message_task"] = asyncio.create_task(periodic_auto_messages(shared, texts, interval, endpoint))
 
 
-async def record_registration(entry, reg, nick, password, ip, port, publish):
+async def record_registration(shared, entry, reg, nick, password, ip, port, publish):
     """Дождаться ответа /mm-статистика (до 40 с), записать аккаунт в JSON, отключить клиента."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 40
     details = {}
     while True:
         details = read_status(entry)
-        if details.get("mm_line") or entry["process"].poll() is not None or loop.time() >= deadline:
+        if details.get("mm_line") or entry["process"].poll() is not None or loop.time() >= deadline \
+                or shared["stop_launch"]:
             break
         await publish(f"Ждём ответ /mm-статистика для {nick}")
         await asyncio.sleep(1)
@@ -688,14 +690,15 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
     entries = shared["bots"]
     previous = progress.text
 
-    async def publish(header="Поочерёдный запуск"):
+    async def publish(header="Поочерёдный запуск", final=False):
         nonlocal previous
         reg = shared.get("reg")
         text = ("📝 Регистрация\n\n" + header + "\n\n" + reg_summary(reg)) if reg else \
             "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
         if text != previous:
             try:
-                await progress.edit_text(text)
+                markup = keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if shared.get("reg") and not final else None
+                await progress.edit_text(text, reply_markup=markup)
                 previous = text
             except TelegramError:
                 pass
@@ -706,7 +709,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 break
             snapshot = resource_snapshot(shared)
             if snapshot is not None and snapshot[-1] == 0:
-                await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва")
+                await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва", final=True)
                 return
             if proxy:
                 await publish(f"Проверка SOCKS5 перед ботом #{number}")
@@ -714,7 +717,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 if shared["stop_launch"]:
                     break
                 if len(results) != 4 or not all(line.startswith("✅") for line in results):
-                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку")
+                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку", final=True)
                     return
             await publish(f"Подключение бота #{number} из {len(accounts)}")
             if shared["stop_launch"]:
@@ -739,7 +742,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                     state = read_state(entry)
                     if state in ("authenticated", "submitted"):
                         if reg:
-                            saved = await record_registration(entry, reg, nick, password, ip, port, publish)
+                            saved = await record_registration(shared, entry, reg, nick, password, ip, port, publish)
                         break
                     if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
                                  "connection_failed", "disconnected", "stopped", "handshake_timeout",
@@ -761,10 +764,10 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                         break
                     await publish(f"Следующий бот #{number + 1} через {math.ceil(remaining)} сек.")
                     await asyncio.sleep(min(1, max(0, deadline - asyncio.get_running_loop().time())))
-        await publish("Запуск остановлен" if shared["stop_launch"] else "Очередь запуска завершена")
+        await publish("Запуск остановлен" if shared["stop_launch"] else "Очередь запуска завершена", final=True)
     except Exception as exc:
         logging.getLogger(__name__).error("Batch launch failed: %s", type(exc).__name__)
-        await publish("Ошибка очереди запуска")
+        await publish("Ошибка очереди запуска", final=True)
     finally:
         accounts.clear()
 
@@ -1275,6 +1278,18 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.args = []
     if action == "menu":
         await start(update, context)
+    elif action == "reg:stop":
+        shared = context.bot_data
+        reg = shared.get("reg")
+        task = shared.get("launch_task")
+        if not reg or task is None or task.done():
+            await update.effective_chat.send_message("Регистрация сейчас не запущена.", reply_markup=menu())
+            return
+        await cancel_launch(shared)
+        await asyncio.gather(*(stop_process(entry) for entry in bots(context).values()))
+        await update.effective_chat.send_message(
+            f"⏹ Регистрация остановлена.\nСоздано: {reg['created']}/{reg['total']}\nЗаписей в JSON: {registry.count()}",
+            reply_markup=menu())
     elif action == "reg:file":
         if registry.PATH.is_file():
             with registry.PATH.open("rb") as f:
