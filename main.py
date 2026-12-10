@@ -16,6 +16,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+import registry
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
 
@@ -446,6 +447,7 @@ def menu():
     return keyboard([
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
+        [("📝 Регистрация в JSON", "mode:register"), ("📄 accounts.json", "reg:file")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
         [("📈 Ресурсы хостинга", "resources"), ("⚙️ Настройки", "settings")],
     ])
@@ -463,6 +465,10 @@ async def begin_mode(update, context, mode):
         await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
         return
     context.user_data.clear()
+    if mode == "register":
+        context.user_data.update(step="reg_endpoint", mode="auto", register=True, accounts=[])
+        await show_screen(update, "Введите IP:Port сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        return
     if mode == "existing":
         context.user_data.update(step="ip", mode=mode, count=1, accounts=[])
         await show_screen(update, "Введите IP-адрес игрового сервера:", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
@@ -499,6 +505,10 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await receive_message_settings(update, context, value)
     elif data.get("step") == "control_input":
         await receive_control(update, context, value)
+    elif data.get("step") == "reg_endpoint":
+        await receive_reg_endpoint(update, context, value)
+    elif data.get("step") == "reg_count":
+        await receive_reg_count(update, context, value)
     elif data.get("step") == "count":
         await set_count(update, context, value)
     elif data.get("step") == "ip":
@@ -554,6 +564,39 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await show_screen(update, "Выберите действие:", reply_markup=menu())
 
 
+REG_MAX = 500
+
+
+async def receive_reg_endpoint(update, context, value):
+    data = context.user_data
+    host, _, port = value.partition(":")
+    try:
+        ip = IPv4Address(host.strip())
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise AddressValueError()
+        if not port.isascii() or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            raise ValueError()
+    except (AddressValueError, ValueError):
+        await show_screen(update, "Формат: публичный IPv4:порт, например 80.66.82.51:5125. Попробуйте ещё раз:")
+        return
+    data.update(ip=str(ip), port=int(port), step="reg_count")
+    await show_screen(update, f"Сколько создать аккаунтов? (1–{REG_MAX})", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+
+
+async def receive_reg_count(update, context, value):
+    data = context.user_data
+    if not value.isascii() or not value.isdecimal() or len(value) > 3 or not 1 <= int(value) <= REG_MAX:
+        await show_screen(update, f"Введите целое число от 1 до {REG_MAX}:")
+        return
+    data["count"] = int(value)
+    used = set()
+    for _ in range(data["count"]):
+        nick = rakbot.random_nick(data["ip"], data["port"], used)
+        used.add(nick.casefold())
+        data["accounts"].append((nick, None))
+    await launch_accounts(update, context)
+
+
 async def accept_password(update, context, password):
     data = context.user_data
     data["accounts"].append((data.pop("pending_nick"), password))
@@ -562,7 +605,8 @@ async def accept_password(update, context, password):
 
 async def launch_accounts(update, context):
     data = context.user_data
-    if running(context) or not 1 <= data["count"] <= max_bots():
+    register = data.get("register") is True
+    if running(context) or not 1 <= data["count"] <= (REG_MAX if register else max_bots()):
         data.clear()
         await show_screen(update, "Запуск недоступен. Проверьте лимит и остановите текущие процессы.", reply_markup=menu())
         return
@@ -578,12 +622,15 @@ async def launch_accounts(update, context):
     context.bot_data["batch"] = secrets.token_hex(4)
     accounts = data.pop("accounts")
     count, ip, port, mode = data["count"], data["ip"], data["port"], data["mode"]
-    tutorial = mode == "auto" and load_settings().get("tutorial") is True
+    tutorial = mode == "auto" and not register and load_settings().get("tutorial") is True
     data.clear()
     shared = context.bot_data
     shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
+    shared["reg"] = ({"ip": ip, "port": port, "total": count, "created": 0, "failed": 0, "current": "—",
+                      "started": time.strftime("%d.%m.%Y %H:%M:%S")} if register else None)
     await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
     progress = await update.effective_chat.send_message(
+        "📝 Регистрация\n\nПодготовка запуска\n\n" + reg_summary(shared["reg"]) if register else
         "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)
     )
     shared["launch_task"] = asyncio.create_task(
@@ -596,13 +643,56 @@ async def launch_accounts(update, context):
         shared["message_task"] = asyncio.create_task(periodic_auto_messages(shared, texts, interval, endpoint))
 
 
+async def record_registration(entry, reg, nick, password, ip, port, publish):
+    """Дождаться ответа /mm-статистика (до 40 с), записать аккаунт в JSON, отключить клиента."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 40
+    details = {}
+    while True:
+        details = read_status(entry)
+        if details.get("mm_line") or entry["process"].poll() is not None or loop.time() >= deadline:
+            break
+        await publish(f"Ждём ответ /mm-статистика для {nick}")
+        await asyncio.sleep(1)
+    mm_line = details.get("mm_line")
+    match = re.search(r"\d+", mm_line or "")
+    if match:
+        account_id, source = int(match.group()), "mm-статистика"
+    else:
+        account_id = (details.get("character") or {}).get("id")
+        source = "game" if account_id is not None else None
+    if password is None:
+        try:
+            password = json.loads(rakbot.profile_path(ip, port, nick).read_text())["password"]
+        except (OSError, ValueError, KeyError):
+            return False
+    registry.add(nick, password, account_id, ip, port, read_state(entry),
+                 time.strftime("%d.%m.%Y %H:%M:%S"), mm_line, source)
+    reg["created"] += 1
+    await stop_process(entry)
+    return True
+
+
+def reg_summary(reg):
+    return (
+        f"Сервер: {reg['ip']}:{reg['port']}\n"
+        f"Создано аккаунтов: {reg['created']}/{reg['total']}\n"
+        f"Не удалось: {reg['failed']}\n"
+        f"Сейчас регистрируется: {reg['current']}\n"
+        f"Записей в JSON: {registry.count()}\n"
+        f"Начало: {reg['started']}"
+    )
+
+
 async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tutorial=False):
     entries = shared["bots"]
     previous = progress.text
 
     async def publish(header="Поочерёдный запуск"):
         nonlocal previous
-        text = "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
+        reg = shared.get("reg")
+        text = ("📝 Регистрация\n\n" + header + "\n\n" + reg_summary(reg)) if reg else \
+            "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
         if text != previous:
             try:
                 await progress.edit_text(text)
@@ -630,8 +720,13 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
             if shared["stop_launch"]:
                 break
             shared["batch_attempted"] = number
+            reg = shared.get("reg")
+            saved = False
+            if reg:
+                reg["current"] = nick
+                await publish(f"Регистрация #{number} из {len(accounts)}")
             try:
-                process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial)
+                process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial, bool(reg))
             except Exception as exc:
                 logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
             else:
@@ -643,6 +738,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                     await publish(f"Подключение бота #{number} из {len(accounts)}")
                     state = read_state(entry)
                     if state in ("authenticated", "submitted"):
+                        if reg:
+                            saved = await record_registration(entry, reg, nick, password, ip, port, publish)
                         break
                     if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
                                  "connection_failed", "disconnected", "stopped", "handshake_timeout",
@@ -654,6 +751,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                         await stop_process(entry)
                         break
                     await asyncio.sleep(1)
+            if reg and not saved and not shared["stop_launch"]:
+                reg["failed"] += 1
             if not shared["stop_launch"] and number < len(accounts):
                 deadline = asyncio.get_running_loop().time() + 10
                 while not shared["stop_launch"]:
@@ -1176,7 +1275,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.args = []
     if action == "menu":
         await start(update, context)
-    elif action in ("mode:existing", "mode:auto"):
+    elif action == "reg:file":
+        if registry.PATH.is_file():
+            with registry.PATH.open("rb") as f:
+                await update.effective_chat.send_document(f, filename="accounts.json", caption=f"Записей: {registry.count()}")
+        else:
+            await update.effective_chat.send_message("accounts.json пока пуст.")
+    elif action in ("mode:existing", "mode:auto", "mode:register"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])

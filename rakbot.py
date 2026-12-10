@@ -80,7 +80,7 @@ def get_profile(ip, port, nick, password=None):
     return path
 
 
-def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False):
+def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False):
     engine = prepare_engine()
     profile = get_profile(ip, port, nick, password)
     status = profile.with_name("status.json")
@@ -92,7 +92,8 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False):
     if proxy:
         env["_BBOT_WORKER_PROXY"] = proxy
     process = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if mode == "auto" and tutorial else "skip"],
+        [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if mode == "auto" and tutorial else "skip"]
+        + (["mm"] if stats else []),
         cwd=engine, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -160,7 +161,7 @@ def is_tutorial_confirmation(dialog):
     )
 
 
-def worker(profile, mode, tutorial=False):
+def worker(profile, mode, tutorial=False, stats=False):
     tutorial = mode == "auto" and tutorial
     sys.path.insert(0, str(ENGINE))
     from bot import Bot
@@ -232,6 +233,15 @@ def worker(profile, mode, tutorial=False):
     players_view = None
     control_result = None
     character = None
+    # /mm-статистика: первая строка ответа (диалог или чат) = ID аккаунта
+    mm = {"enabled": stats, "ready_at": None, "sent_at": None, "sent": 0, "line": None}
+    mm_command = "/mm-статистика"
+
+    def mm_first_line(text):
+        for line in re.sub(r"\{[0-9A-Fa-f]{6}\}", "", str(text or "")).splitlines():
+            if line.strip():
+                return line.strip()[:200]
+        return None
 
     def clean(value):
         value = str(value or "").replace(account["password"], "[скрыто]")
@@ -263,6 +273,8 @@ def worker(profile, mode, tutorial=False):
     def on_chat(api, message):
         with lock:
             recent_text.append("Чат: " + clean(message))
+            if mm["sent_at"] is not None and mm["line"] is None and time.monotonic() - mm["sent_at"] < 15:
+                mm["line"] = mm_first_line(clean(message))
 
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
@@ -272,6 +284,9 @@ def worker(profile, mode, tutorial=False):
     @emitter.on("onShowDialog", sync=True)
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
+        with lock:
+            if mm["sent_at"] is not None and mm["line"] is None:
+                mm["line"] = mm_first_line(clean(info))
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
@@ -764,6 +779,7 @@ def worker(profile, mode, tutorial=False):
                                     "confirmation_failed" if tutorial_confirmation_attempted else
                                     "skip_attempted" if tutorial_skip_attempted else "waiting_quest")
                                    if mode == "auto" and (tutorial or tutorial_seen) else None,
+                       "mm_line": mm["line"], "mm_sent": mm["sent"],
                        "spawn_queued": spawn_queued, "position": server_position,
                        "events": list(events),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
@@ -996,6 +1012,22 @@ def worker(profile, mode, tutorial=False):
                             with lock:
                                 tutorial_trace.append("Ошибка движения: " + type(exc).__name__)
                 execute_control(bot.api, auth_state)
+                if mm["enabled"] and mm["line"] is None and mm["sent"] < 2 \
+                        and auth_state in ("authenticated", "submitted"):
+                    now = time.monotonic()
+                    if mm["ready_at"] is None:
+                        mm["ready_at"] = now + 8
+                    elif now >= mm["ready_at"] and (mm["sent_at"] is None or now - mm["sent_at"] > 15):
+                        try:
+                            bot.api.sendchat(mm_command)
+                            with lock:
+                                mm["sent_at"] = now
+                                mm["sent"] += 1
+                                note("Команда /mm-статистика передана движку")
+                        except Exception as exc:
+                            with lock:
+                                note("Ошибка отправки /mm-статистика (" + type(exc).__name__ + ")")
+                                mm["sent"] = 2
                 api = bot.api
                 dialog = api.GetDialog()
                 character = {
@@ -1065,4 +1097,4 @@ def worker(profile, mode, tutorial=False):
 
 
 if __name__ == "__main__":
-    sys.exit(worker(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3 and sys.argv[3] == "tutorial"))
+    sys.exit(worker(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3 and sys.argv[3] == "tutorial", "mm" in sys.argv[4:]))
