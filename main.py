@@ -1,5 +1,4 @@
 import asyncio
-import fcntl
 from html import escape
 import json
 import logging
@@ -13,7 +12,7 @@ from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import BadRequest, Conflict, TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
@@ -458,7 +457,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot (сборка register-2)\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📝 Регистрация в JSON — запись аккаунтов в accounts.json\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение", reply_markup=menu())
 
 
 async def begin_mode(update, context, mode):
@@ -1370,12 +1369,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def error_handler(update, context):
-    if isinstance(context.error, Conflict):
-        logging.getLogger(__name__).error(
-            "Telegram Conflict: этим же BOT_TOKEN уже занят другой запущенный экземпляр бота "
-            "(другой хостинг/контейнер/старая версия). Остановите лишние копии — иначе кнопки "
-            "будут работать через раз и меню будет разным.")
-        return
     # Do not log raw updates or exception messages: they may contain passwords or tokens.
     logging.getLogger(__name__).error("Telegram handler failed: %s", type(context.error).__name__)
     if isinstance(update, Update) and update.callback_query and update.effective_chat and allowed(update):
@@ -1391,22 +1384,8 @@ async def shutdown(app):
     await asyncio.gather(*(stop_process(entry) for entry in app.bot_data.get("bots", {}).values()))
 
 
-def acquire_instance_lock():
-    """Не даём запустить вторую копию из этой же папки: иначе две копии делят один токен."""
-    rakbot.DATA.mkdir(mode=0o700, exist_ok=True)
-    handle = open(rakbot.DATA / "main.lock", "w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        raise SystemExit("Bbot уже запущен из этой папки. Остановите старый процесс (pkill -f main.py) и повторите.")
-    handle.write(str(os.getpid()))
-    handle.flush()
-    return handle
-
-
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    lock = acquire_instance_lock()  # noqa: F841 — держим дескриптор до выхода
     logging.getLogger("httpx").setLevel(logging.WARNING)
     int(os.environ["BOT_OWNER_ID"])
     max_bots()
