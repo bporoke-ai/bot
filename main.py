@@ -1,4 +1,5 @@
 import asyncio
+import io
 from html import escape
 import json
 import logging
@@ -451,6 +452,7 @@ def menu():
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
         [("📝 Регистрация в JSON", "mode:register"), ("📄 accounts.json", "reg:file")],
+        [("⬆️ Level UP", "mode:levelup")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
         [("📈 Ресурсы хостинга", "resources"), ("⚙️ Настройки", "settings")],
     ])
@@ -460,7 +462,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — афк-прокачка уровня\n📊 Статус — управление и обучение", reply_markup=menu())
 
 
 async def begin_mode(update, context, mode):
@@ -471,6 +473,10 @@ async def begin_mode(update, context, mode):
     if mode == "register":
         context.user_data.update(step="reg_endpoint", mode="auto", register=True, accounts=[])
         await show_screen(update, "Введите IP:Port сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        return
+    if mode == "levelup":
+        context.user_data.update(step="lvl_endpoint", mode="levelup")
+        await show_screen(update, "⬆️ Level UP\n\nБоты (до 10 аккаунтов) зайдут на сервер и каждые 10 минут будут идти 2 секунды, чтобы набирать игровое время и не вылетать по AFK. Статистика из /mm пишется в account.json каждого аккаунта.\n\nШаг 1/2. Введите IP:порт сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "existing":
         context.user_data.update(step="ip", mode=mode, count=1, accounts=[])
@@ -508,6 +514,10 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await receive_message_settings(update, context, value)
     elif data.get("step") == "control_input":
         await receive_control(update, context, value)
+    elif data.get("step") == "lvl_endpoint":
+        await receive_levelup_endpoint(update, context, value)
+    elif data.get("step") == "lvl_accounts":
+        await receive_levelup_accounts(update, context)
     elif data.get("step") == "reg_endpoint":
         await receive_reg_endpoint(update, context, value)
     elif data.get("step") == "reg_count":
@@ -651,7 +661,7 @@ async def record_registration(shared, entry, reg, nick, password, ip, port, publ
     """Дождаться, пока бот сам выполнит /mm → «Статистика» и получит «№ аккаунта»,
     записать аккаунт в JSON и отключить клиента."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 90
+    deadline = loop.time() + 120
     details = {}
     while True:
         details = read_status(entry)
@@ -671,7 +681,8 @@ async def record_registration(shared, entry, reg, nick, password, ip, port, publ
         except (OSError, ValueError, KeyError):
             return False
     registry.add(nick, password, account_id, ip, port, read_state(entry),
-                 time.strftime("%d.%m.%Y %H:%M:%S"), mm_line, source, player_id)
+                 time.strftime("%d.%m.%Y %H:%M:%S"), mm_line, source, player_id,
+                 details.get("mm_trace") or details.get("events"))
     reg["created"] += 1
     if account_id is not None:
         reg["with_id"] += 1
@@ -777,6 +788,332 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
         accounts.clear()
 
 
+# ---------------------------------------------------------------- Level UP
+
+LEVELUP_MAX = 10
+LEVELUP_ONLINE = ("authenticated", "submitted")
+LEVELUP_FAILED = ("timeout", "closed", "error", "registration_required", "nickname_taken",
+                  "connection_failed", "disconnected", "stopped", "handshake_timeout",
+                  "connection_rejected", "transport_error", "server_timeout")
+LEVELUP_DELAYS = (15, 30, 60, 120, 300)   # пауза перед переподключением, с
+LEVELUP_FIRST_LOGIN_TRIES = 5             # сколько раз пробуем войти, если ни разу не удалось
+LEVELUP_STAGGER = 10                      # пауза между запусками ботов, с
+LEVELUP_BOARD_EVERY = 5                   # как часто обновлять общую «доску», с
+
+
+def parse_endpoint(value):
+    host, _, port = value.partition(":")
+    try:
+        ip = IPv4Address(host.strip())
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise AddressValueError()
+        if not port.isascii() or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            raise ValueError()
+    except (AddressValueError, ValueError):
+        return None
+    return str(ip), int(port)
+
+
+def parse_levelup_accounts(text, limit):
+    """Строки «Nick_Surname пароль» (пароль «-» — аккаунта ещё нет). Возвращает (список, ошибка)."""
+    accounts, seen = [], set()
+    for number, line in enumerate((ln.strip() for ln in text.splitlines()), 1):
+        if not line:
+            continue
+        nick, _, password = line.partition(" ")
+        password = password.strip()
+        if len(nick) > 20 or not re.fullmatch(r"[A-Za-z]+_[A-Za-z]+", nick):
+            return None, f"Строка {number}: ник должен быть в формате Nick_Surname (латиница, до 20 символов)."
+        if not password or len(password) > 128:
+            return None, f"Строка {number}: после ника укажите пароль (до 128 символов) или «-», если аккаунта нет."
+        if nick.casefold() in seen:
+            return None, f"Строка {number}: ник {nick} указан дважды."
+        seen.add(nick.casefold())
+        accounts.append((nick, None if password == "-" else password))
+    if not accounts:
+        return None, "Не нашёл ни одного аккаунта."
+    if len(accounts) > limit:
+        return None, f"Можно не более {limit} аккаунтов за раз, а прислано {len(accounts)}."
+    return accounts, None
+
+
+async def receive_levelup_endpoint(update, context, value):
+    endpoint = parse_endpoint(value)
+    if endpoint is None:
+        await show_screen(update, "Формат: публичный IPv4:порт, например 80.66.82.51:5125. Попробуйте ещё раз:")
+        return
+    limit = min(LEVELUP_MAX, max_bots())
+    context.user_data.update(ip=endpoint[0], port=endpoint[1], step="lvl_accounts")
+    await show_screen(update,
+        f"Шаг 2/2. Отправьте до {limit} аккаунтов одним сообщением, по одному в строке:\n\n"
+        "Nick_Surname пароль\nNick_Surname -\n\n"
+        "«-» вместо пароля — аккаунта ещё нет, бот зарегистрирует его со случайным паролем.\n"
+        "Сообщение с паролями будет удалено, но Telegram не является защищённым хранилищем паролей.",
+        reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+
+
+async def receive_levelup_accounts(update, context):
+    text = update.effective_message.text
+    try:
+        await update.effective_message.delete()
+    except TelegramError:
+        pass
+    accounts, error = parse_levelup_accounts(text, min(LEVELUP_MAX, max_bots()))
+    if error:
+        await update.effective_chat.send_message(error + "\nОтправьте список ещё раз:")
+        return
+    await start_levelup(update, context, accounts)
+
+
+def levelup_halted(shared, info):
+    return shared["stop_launch"] or info.get("stop", False)
+
+
+async def levelup_pause(shared, info, seconds):
+    end = asyncio.get_running_loop().time() + seconds
+    while not levelup_halted(shared, info) and asyncio.get_running_loop().time() < end:
+        await asyncio.sleep(1)
+
+
+def stat_level(details):
+    fields = ((details.get("stats") or {}).get("fields")) or {}
+    for key, value in fields.items():
+        if "уровень" in key.casefold() or "level" in key.casefold():
+            return value
+    return None
+
+
+async def start_levelup(update, context, accounts):
+    data = context.user_data
+    ip, port = data["ip"], data["port"]
+    if running(context):
+        data.clear()
+        await update.effective_chat.send_message("Сначала остановите запущенные RakBot.", reply_markup=menu())
+        return
+    use_proxy = proxy_enabled()
+    proxy = proxy_address() if use_proxy else None
+    if use_proxy and not proxy:
+        data.clear()
+        await update.effective_chat.send_message("Прокси включён, но адрес не задан корректно. Проверьте настройки.", reply_markup=menu())
+        return
+    data.clear()
+    shared = context.bot_data
+    bots(context).clear()
+    stop_messages(shared)
+    shared["batch"] = secrets.token_hex(4)
+    count = len(accounts)
+    shared.update(batch_total=count, batch_attempted=count, stop_launch=False, reg=None)
+    infos = {number: {"nick": nick, "restarts": 0, "started": time.time(), "online": False,
+                      "event": "ожидает запуска", "stop": False, "fatal": False}
+             for number, (nick, _) in enumerate(accounts, 1)}
+    shared["levelup"] = {"ip": ip, "port": port, "infos": infos, "accounts": [nick for nick, _ in accounts]}
+    markup = keyboard([[("📊 Статус ботов", "status"), ("📄 account.json", "lvl:file")],
+                       [("⏹ Остановить всех", "stop")]])
+    progress = await update.effective_chat.send_message(
+        f"⬆️ Level UP: запуск {count} бот(ов) на {ip}:{port}\n"
+        f"Боты стартуют по очереди с паузой {LEVELUP_STAGGER} сек.", reply_markup=markup)
+    shared["launch_task"] = asyncio.create_task(
+        run_levelup_group(shared, update.effective_chat, progress, markup, ip, port, accounts, proxy, infos))
+
+
+def levelup_board(shared, infos, ip, port):
+    lines = ["⬆️ Level UP", f"Сервер: {ip}:{port}", ""]
+    now = time.time()
+    for number, info in infos.items():
+        entry = shared["bots"].get(number)
+        details = read_status(entry) if entry is not None and entry["process"].poll() is None else {}
+        walker = details.get("levelup") or {}
+        if info["fatal"]:
+            icon, text = "🔴", info["event"]
+        elif info.get("stop"):
+            icon, text = "⏹", "остановлен"
+        elif info["online"]:
+            icon = "🟢"
+            if walker.get("walking"):
+                nxt = "идёт"
+            elif walker.get("next_walk_in") is not None:
+                nxt = f"след. через {walker['next_walk_in'] // 60}м{walker['next_walk_in'] % 60:02d}с"
+            else:
+                nxt = "ждёт мир"
+            level = stat_level(details)
+            text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
+        else:
+            icon, text = "🟡", info["event"]
+        extra = f" ↻{info['restarts']}" if info["restarts"] else ""
+        lines.append(f"{icon} #{number} {info['nick']} — {text}{extra}")
+    online = sum(1 for i in infos.values() if i["online"])
+    lines.extend(["", f"В игре: {online}/{len(infos)}", "Обновлено: " + time.strftime("%H:%M:%S", time.localtime(now))])
+    return "\n".join(lines)
+
+
+async def run_levelup_group(shared, chat, progress, markup, ip, port, accounts, proxy, infos):
+    previous = progress.text
+
+    async def publish():
+        nonlocal previous
+        text = levelup_board(shared, infos, ip, port)
+        body = text.rsplit("\nОбновлено:", 1)[0]
+        if body != previous.rsplit("\nОбновлено:", 1)[0]:
+            try:
+                await progress.edit_text(text, reply_markup=markup)
+                previous = text
+            except TelegramError:
+                pass
+
+    async def board():
+        while True:
+            await asyncio.sleep(LEVELUP_BOARD_EVERY)
+            await publish()
+
+    async def one(number, nick, password):
+        await levelup_pause(shared, infos[number], LEVELUP_STAGGER * (number - 1))
+        if not levelup_halted(shared, infos[number]):
+            await run_levelup(shared, chat, number, ip, port, nick, password, proxy, infos[number])
+
+    board_task = asyncio.create_task(board())
+    try:
+        await asyncio.gather(*(one(n, nick, pw) for n, (nick, pw) in enumerate(accounts, 1)))
+    finally:
+        board_task.cancel()
+        await publish()
+
+
+def levelup_summary(entry, details):
+    info = entry.get("levelup_info") or {}
+    walker = details.get("levelup") or {}
+    lines = ["⬆️ Level UP"]
+    if walker.get("walking"):
+        lines.append("Сейчас: 🚶 идёт (2 сек.)")
+    elif walker.get("next_walk_in") is not None:
+        left = walker["next_walk_in"]
+        lines.append(f"Следующая прогулка через: {left // 60} мин {left % 60} сек")
+    else:
+        lines.append("Следующая прогулка: после входа в игру")
+    lines.append(f"Прогулок за сессию: {walker.get('walks', 0)}")
+    if walker.get("last_walk"):
+        lines.append("Последняя: " + time.strftime("%H:%M:%S", time.localtime(walker["last_walk"])))
+    lines.append(f"Переподключений: {info.get('restarts', 0)}")
+    if info.get("started"):
+        minutes = int(time.time() - info["started"]) // 60
+        lines.append(f"Работает: {minutes // 60} ч {minutes % 60} мин")
+    stats = details.get("stats") or {}
+    if stats.get("fields"):
+        lines.extend(["", "📋 /mm → Статистика (обновлено " + str(stats.get("updated_at")) + ")"])
+        lines.extend(f"{key}: {value}" for key, value in list(stats["fields"].items())[:15])
+    return "\n".join(lines)
+
+
+def levelup_accounts_json(shared):
+    state = shared.get("levelup") or {}
+    result = []
+    for nick in state.get("accounts", []):
+        path = rakbot.profile_path(state["ip"], state["port"], nick)
+        data = rakbot.read_account(path)
+        if data:
+            result.append(data)
+    return result
+
+
+async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, info):
+    """Держит одного бота в игре: при любом обрыве запускает его заново (с растущей паузой)."""
+    entries = shared["bots"]
+    loop = asyncio.get_running_loop()
+    mode = "auto" if password is None and not rakbot.profile_path(ip, port, nick).is_file() else "existing"
+    ever_online = False
+    failures = 0
+
+    async def fatal_stop(text):
+        info.update(fatal=True, online=False, event=text[:120])
+        try:
+            await chat.send_message(f"⛔ #{number} {nick}: {text}")
+        except TelegramError:
+            pass
+
+    try:
+        while not levelup_halted(shared, info):
+            snapshot = resource_snapshot(shared)
+            while snapshot is not None and snapshot[-1] == 0 and not levelup_halted(shared, info):
+                info["event"] = "ждёт свободную RAM"
+                await levelup_pause(shared, info, 30)
+                snapshot = resource_snapshot(shared)
+            if proxy:
+                info["event"] = "проверка прокси"
+                results = await asyncio.to_thread(configured_test, proxy)
+                if len(results) != 4 or not all(line.startswith("✅") for line in results):
+                    await fatal_stop("прокси не прошёл UDP-проверку")
+                    return
+            info["event"] = "подключение"
+            try:
+                process, status = await asyncio.to_thread(
+                    rakbot.launch, ip, port, nick, mode, password, proxy, False, True, True)
+            except Exception as exc:
+                logging.getLogger(__name__).error("Level UP launch failed: %s", type(exc).__name__)
+                process = None
+            password = None  # дальше пароль берётся из сохранённого профиля
+            online_at = None
+            state = "connecting"
+            failure = {}
+            if process is not None:
+                entry = {"process": process, "status": status, "nick": nick, "endpoint": f"{ip}:{port}",
+                         "proxy": bool(proxy), "tutorial_enabled": False, "levelup": True, "levelup_info": info}
+                entries[number] = entry
+                deadline = loop.time() + 90
+                while not levelup_halted(shared, info) and process.poll() is None:
+                    state = read_state(entry)
+                    if state in LEVELUP_ONLINE:
+                        if online_at is None:
+                            online_at = loop.time()
+                            info.update(online=True, event="в игре")
+                            if mode == "auto":
+                                mode = "existing"  # аккаунт создан: следующие входы — по сохранённому паролю
+                    elif state in LEVELUP_FAILED:
+                        break
+                    elif online_at is None:
+                        info["event"] = "подключение"
+                        if loop.time() >= deadline:
+                            entry["launch_timeout"] = True
+                            break
+                    else:
+                        info.update(online=False, event="переподключение")
+                    if online_at is not None and state in LEVELUP_ONLINE:
+                        info["online"] = True
+                    await asyncio.sleep(2)
+                failure = read_status(entry).get("failure") or {}
+                await stop_process(entry)
+            info["online"] = False
+            if levelup_halted(shared, info):
+                info["event"] = "остановлен"
+                return
+            reason = str(failure.get("reason") or state)[:100]
+            fatal = None
+            if state == "registration_required":
+                fatal = "аккаунт не зарегистрирован — запустите заново и вместо пароля укажите «-»"
+            elif state == "nickname_taken":
+                fatal = "ник занят другим аккаунтом — укажите его пароль или другой ник"
+            elif failure.get("stage") == "invalid_password" or reason[:2] in ("1:", "3:"):
+                fatal = "сервер отклонил подключение: " + reason
+            if online_at is not None:
+                ever_online = True
+                failures = 0
+            else:
+                failures += 1
+                if not ever_online and failures >= LEVELUP_FIRST_LOGIN_TRIES and fatal is None:
+                    fatal = f"не удалось войти {failures} раз подряд ({reason}); проверьте IP, порт, ник и пароль"
+            if fatal:
+                await fatal_stop(fatal)
+                return
+            delay = LEVELUP_DELAYS[min(failures, len(LEVELUP_DELAYS)) - 1] if failures else LEVELUP_DELAYS[0]
+            delay += 3 * (number - 1)  # разводим переподключения, чтобы боты не стучались разом
+            info["restarts"] += 1
+            info["event"] = f"обрыв ({reason}), повтор через {delay} с"
+            await levelup_pause(shared, info, delay)
+    except Exception as exc:
+        logging.getLogger(__name__).error("Level UP supervisor failed: %s", type(exc).__name__)
+        await fatal_stop("внутренняя ошибка")
+    finally:
+        info["online"] = False
+
+
 async def cancel_launch(shared):
     shared["stop_launch"] = True
     task = shared.get("launch_task")
@@ -842,7 +1179,7 @@ def bot_keyboard(context, number, entry):
 
 
 def format_private_status(number, entry):
-    headings = ("🤖 Бот #", "🌐 Подключение", "📚 Дядя Слава", "👤 Персонаж")
+    headings = ("🤖 Бот #", "🌐 Подключение", "📚 Дядя Слава", "👤 Персонаж", "⬆️ Level UP")
     text = "\n".join(f"<b>{escape(line)}</b>" if line.startswith(headings) else escape(line)
                      for line in format_status(number, entry).splitlines())
     try:
@@ -959,7 +1296,10 @@ def format_status(number, entry):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
         lines.append("Превышено время ожидания входа (60 сек.)")
-    lines.extend(["", tutorial_summary(details, entry.get("tutorial_enabled"))])
+    if entry.get("levelup"):
+        lines.extend(["", levelup_summary(entry, details)])
+    else:
+        lines.extend(["", tutorial_summary(details, entry.get("tutorial_enabled"))])
     character = details.get("character") or {}
     coords = character.get("position") or details.get("position")
     if character or coords is not None:
@@ -1073,6 +1413,8 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         if context.bot_data.get("message_bot") in entries and entries[context.bot_data["message_bot"]] is entry:
             stop_messages(context.bot_data)
+        if entry.get("levelup"):
+            entry["levelup_info"]["stop"] = True
         await stop_process(entry)
         number = next(number for number, item in entries.items() if item is entry)
         await show_screen(update, f"⏹ Бот #{number} — {entry['nick']} остановлен.", reply_markup=bot_keyboard(context, number, entry))
@@ -1295,13 +1637,21 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.effective_chat.send_message(
             f"⏹ Регистрация остановлена.\nСоздано: {reg['created']}/{reg['total']}\nЗаписей в JSON: {registry.count()}",
             reply_markup=menu())
+    elif action == "lvl:file":
+        data = levelup_accounts_json(context.bot_data)
+        if data:
+            payload = io.BytesIO(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+            await update.effective_chat.send_document(payload, filename="levelup_accounts.json",
+                                                      caption=f"Аккаунтов: {len(data)}. Файл содержит пароли: не публикуйте его.")
+        else:
+            await update.effective_chat.send_message("Данных аккаунтов пока нет.")
     elif action == "reg:file":
         if registry.PATH.is_file():
             with registry.PATH.open("rb") as f:
                 await update.effective_chat.send_document(f, filename="accounts.json", caption=f"Записей: {registry.count()}")
         else:
             await update.effective_chat.send_message("accounts.json пока пуст.")
-    elif action in ("mode:existing", "mode:auto", "mode:register"):
+    elif action in ("mode:existing", "mode:auto", "mode:register", "mode:levelup"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])

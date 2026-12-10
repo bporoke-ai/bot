@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZipFile
 from transport_diagnostics import TutorialTransportDiagnostics
+from levelup import LevelUpWalker
 from tutorial import (WALK_TASKS, normalize, npc_answer, walk_target,
                       slava_map_target, slava_interaction_ready, kiosk_marker)
 
@@ -66,6 +67,36 @@ def random_nick(ip, port, used):
             return nick
 
 
+def read_account(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_account(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(".tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.replace(path)
+
+
+STATS_REFRESH = 1800.0   # Level UP: как часто перечитывать /mm → «Статистика» (секунды)
+
+
+def parse_stats(text):
+    """«Ключ: значение» из диалога статистики → словарь (цвета {RRGGBB} убраны)."""
+    fields = {}
+    for line in str(text or "").splitlines():
+        line = re.sub(r"\{[0-9A-Fa-f]{6,8}\}", "", line).strip()
+        key, sep, value = line.partition(":")
+        if sep and key.strip() and value.strip() and len(key) <= 60:
+            fields[key.strip()] = value.strip()[:200]
+    return fields
+
+
 def get_profile(ip, port, nick, password=None):
     path = profile_path(ip, port, nick)
     folder = path.parent
@@ -73,14 +104,13 @@ def get_profile(ip, port, nick, password=None):
     if password is not None or not path.exists():
         if password is None:
             password = str(100000 + secrets.randbelow(900000))
-        tmp = path.with_suffix(".tmp")
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"ip": ip, "port": port, "nick": nick, "password": password}, f)
-        tmp.replace(path)
+        data = read_account(path)
+        data.update({"ip": ip, "port": port, "nick": nick, "password": password})
+        write_account(path, data)
     return path
 
 
-def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False):
+def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False):
     engine = prepare_engine()
     profile = get_profile(ip, port, nick, password)
     status = profile.with_name("status.json")
@@ -93,7 +123,7 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stat
         env["_BBOT_WORKER_PROXY"] = proxy
     process = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if mode == "auto" and tutorial else "skip"]
-        + (["mm"] if stats else []),
+        + (["mm"] if stats else []) + (["levelup"] if levelup else []),
         cwd=engine, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -161,7 +191,7 @@ def is_tutorial_confirmation(dialog):
     )
 
 
-def worker(profile, mode, tutorial=False, stats=False):
+def worker(profile, mode, tutorial=False, stats=False, levelup=False):
     tutorial = mode == "auto" and tutorial
     sys.path.insert(0, str(ENGINE))
     from bot import Bot
@@ -235,12 +265,19 @@ def worker(profile, mode, tutorial=False, stats=False):
     character = None
     # Номер аккаунта: /mm -> «Меню игрока» -> «Статистика» -> строка «№ аккаунта: N»
     mm = {"enabled": stats, "ready_at": None, "sent_at": None, "sent": 0, "attempts": 0,
-          "stage": None, "select_row": None, "account_id": None, "line": None}
+          "stage": None, "select_row": None, "account_id": None, "line": None,
+          "stats_text": None, "stats_saved": None, "refresh_at": None}
     mm_command = "/mm"
-    mm_max_attempts = 4
-    mm_retry_after = 12.0
+    walker = LevelUpWalker() if levelup else None
+    mm_max_attempts = 6
+    mm_retry_after = 10.0
     color_re = re.compile(r"\{[0-9A-Fa-f]{6,8}\}")
-    account_re = re.compile(r"(?:№|N[o°]?\.?|Номер)\s*аккаунта[\s:：\-]*([0-9]{1,12})", re.IGNORECASE)
+    account_re = re.compile(r"аккаунт\w*[^0-9\n]{0,12}?([0-9]{1,12})", re.IGNORECASE)
+    mm_trace = deque(maxlen=30)
+
+    def mm_log(text):
+        flat = " ⏎ ".join(color_re.sub("", str(text or "")).split("\n"))
+        mm_trace.append(time.strftime("%H:%M:%S", time.gmtime()) + " " + flat[:220])
 
     def mm_scan(text):
         """Найти «№ аккаунта: N» в сыром тексте (до clean(), чтобы пароль не маскировал число)."""
@@ -295,6 +332,8 @@ def worker(profile, mode, tutorial=False, stats=False):
     def on_chat(api, message):
         with lock:
             mm_scan(message)
+            if mm["enabled"] and mm["sent"] and mm["account_id"] is None:
+                mm_log("ЧАТ " + str(message))
             recent_text.append("Чат: " + clean(message))
 
     @emitter.on("OnGameText", sync=True)
@@ -306,16 +345,16 @@ def worker(profile, mode, tutorial=False, stats=False):
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
-            if mm["enabled"] and mm["sent"] and mm["account_id"] is None:
+            if mm["enabled"] and mm["account_id"] is None:
+                mm_log(f"ДИАЛОГ id={dialog_id} style={style} [{title}] {info}")
                 mm_scan(f"{title or ''}\n{info or ''}")
-                if mm["account_id"] is None:
-                    head = color_re.sub("", str(title or "")).casefold()
-                    body = color_re.sub("", str(info or "")).casefold()
-                    if style in (2, 4, 5) and ("меню игрока" in head or "список команд" in body):
-                        row = mm_menu_row(style, info)
-                        if row is not None:
-                            mm["select_row"] = row
-                            note(f"Меню игрока получено: выбираю «Статистика» (строка {row + 1})")
+                if mm["account_id"] is not None and mm["stats_text"] is None:
+                    mm["stats_text"] = color_re.sub("", f"{title or ''}\n{info or ''}")
+                if mm["account_id"] is None and mm["sent"] and style in (2, 4, 5):
+                    row = mm_menu_row(style, info)
+                    if row is not None:
+                        mm["select_row"] = row
+                        note(f"Меню получено: выбираю «Статистика» (строка {row + 1})")
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
@@ -635,6 +674,8 @@ def worker(profile, mode, tutorial=False, stats=False):
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
         with lock:
             world_seen = False
+            if walker is not None:
+                walker.reset()
             frozen = checkpoint = inventory = character = control_result = players_view = None
             race_checkpoint = None
             map_icons.clear()
@@ -771,6 +812,42 @@ def worker(profile, mode, tutorial=False, stats=False):
             control_result = clean(result)
             note(control_result)
 
+    def save_and_refresh_stats(api):
+        """Записать «Статистику игрока» в account.json и раз в STATS_REFRESH перечитать."""
+        now = time.monotonic()
+        with lock:
+            text = mm["stats_text"] or (mm["line"] if mm["account_id"] is not None else None)
+        if text is not None and not mm.get("stats_written"):
+            fields = parse_stats(clean(text))
+            saved = {"updated_at": time.strftime("%d.%m.%Y %H:%M:%S"), "account_number": mm["account_id"],
+                     "fields": fields, "raw": clean(text)}
+            try:
+                data = read_account(profile)
+                data["stats"] = saved
+                data["account_number"] = mm["account_id"]
+                write_account(profile, data)
+                with lock:
+                    mm["stats_written"] = True
+                    mm["stats_saved"] = {"updated_at": saved["updated_at"], "fields": fields}
+                    note("Статистика из /mm записана в account.json")
+            except OSError as exc:
+                with lock:
+                    note("Ошибка записи account.json (" + type(exc).__name__ + ")")
+            try:   # закрыть диалог статистики, чтобы он не мешал движению
+                dialog = api.GetDialog()
+                if dialog and dialog.get("dialog_id") not in (None, -1, 65535):
+                    api.SendDialogResponse(r=0, i="")
+            except Exception:
+                pass
+        if mm["stage"] in ("done", "failed") and mm["refresh_at"] is None:
+            mm["refresh_at"] = now + STATS_REFRESH
+        elif mm["refresh_at"] is not None and now >= mm["refresh_at"]:
+            with lock:
+                mm.update(stage=None, ready_at=None, sent_at=None, attempts=0, select_row=None,
+                          account_id=None, line=None, stats_text=None, stats_written=False,
+                          refresh_at=None)
+                note("Обновление статистики: повторный запрос /mm")
+
     last_report = None
     last_state = None
     last_snapshot_at = 0.0
@@ -790,7 +867,7 @@ def worker(profile, mode, tutorial=False, stats=False):
             state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
-        elif now - last_snapshot_at < 3.0:
+        elif now - last_snapshot_at < (5.0 if walker is not None else 3.0):
             return
         last_snapshot_at = now
         tmp = status.with_suffix(".tmp")
@@ -811,8 +888,10 @@ def worker(profile, mode, tutorial=False, stats=False):
                                     "confirmation_failed" if tutorial_confirmation_attempted else
                                     "skip_attempted" if tutorial_skip_attempted else "waiting_quest")
                                    if mode == "auto" and (tutorial or tutorial_seen) else None,
+                       "levelup": walker.snapshot() if walker is not None else None,
+                       "stats": mm["stats_saved"],
                        "mm_line": mm["line"], "mm_sent": mm["sent"], "mm_account_id": mm["account_id"],
-                       "mm_stage": mm["stage"], "mm_attempts": mm["attempts"],
+                       "mm_stage": mm["stage"], "mm_attempts": mm["attempts"], "mm_trace": list(mm_trace),
                        "spawn_queued": spawn_queued, "position": server_position,
                        "events": list(events),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
@@ -842,7 +921,7 @@ def worker(profile, mode, tutorial=False, stats=False):
         try:
             bot = HeadlessBot(
                 account["ip"], account["port"], account["nick"],
-                sync_scheduler=PlayerSyncScheduler(), fps=50,
+                sync_scheduler=PlayerSyncScheduler(), fps=20 if levelup else 50,
                 proxy_address=proxy,
                 json_ui=JsonUIConfig(console_output=False),
                 registration=RegistrationConfig(
@@ -911,6 +990,21 @@ def worker(profile, mode, tutorial=False, stats=False):
                         with lock:
                             note("Выбор спавна отклонён: ID не подтверждён меню")
                 auth_state = bot.session.registration.status()["state"]
+                if mm["enabled"] and auth_state in ("authenticated", "submitted"):
+                    with lock:
+                        first_spawn = next((v for v in (spawn_options or []) if type(v) is int), None)
+                        pick = first_spawn is not None and not mm.get("spawn_picked") and walker is None
+                        if pick:
+                            mm["spawn_picked"] = True
+                    if pick:
+                        try:
+                            sent = bot.api.select_spawn(first_spawn)
+                            with lock:
+                                note(f"Авто-выбор спавна {first_spawn}: " + ("отправлен" if sent else "не отправлен"))
+                                mm_log(f"АВТОСПАВН {first_spawn}")
+                        except Exception as exc:
+                            with lock:
+                                note("Ошибка авто-выбора спавна (" + type(exc).__name__ + ")")
                 with lock:
                     send_stopq = (mode == "auto" and not tutorial and tutorial_quest_active
                                   and not tutorial_skip_attempted
@@ -1045,8 +1139,28 @@ def worker(profile, mode, tutorial=False, stats=False):
                             with lock:
                                 tutorial_trace.append("Ошибка движения: " + type(exc).__name__)
                 execute_control(bot.api, auth_state)
+                if walker is not None and auth_state in ("authenticated", "submitted"):
+                    with lock:
+                        in_world = server_position is not None or spawn_queued
+                        options = spawn_options
+                        blocked = frozen is True
+                    ready = (not blocked and not manual_control_pending()
+                             and mm["stage"] not in ("menu_requested", "stats_requested")
+                             and bot.api.getbotsyncstate() == "onfoot"
+                             and bot.api.getbottargetposition() is None)
+                    try:
+                        notes = walker.tick(bot.api, in_world, ready, options)
+                    except Exception as exc:
+                        notes = ["Level UP: ошибка шага (" + type(exc).__name__ + ")"]
+                    if notes:
+                        with lock:
+                            for line in notes:
+                                note(line)
+                if mm["enabled"] and walker is not None:
+                    save_and_refresh_stats(bot.api)
                 if mm["enabled"] and mm["stage"] not in ("done", "failed") \
-                        and auth_state in ("authenticated", "submitted"):
+                        and auth_state in ("authenticated", "submitted") \
+                        and (walker is None or walker.next_walk is not None):
                     now = time.monotonic()
                     with lock:
                         if mm["account_id"] is not None:
@@ -1082,6 +1196,7 @@ def worker(profile, mode, tutorial=False, stats=False):
                                         mm["sent"] += 1
                                         mm["stage"] = "menu_requested"
                                         note(f"Команда {mm_command} передана движку (попытка {mm['attempts']})")
+                                        mm_log(f"ОТПРАВЛЕНО {mm_command} (попытка {mm['attempts']}), спавн-меню: {spawn_options}, позиция: {server_position}")
                                 except Exception as exc:
                                     mm["stage"] = "failed"
                                     with lock:
@@ -1142,7 +1257,7 @@ def worker(profile, mode, tutorial=False, stats=False):
             else:
                 report("disconnected")
                 return 1
-            time.sleep(1)
+            time.sleep(0.1 if walker is not None and walker.walking else 1)
         report("stopped")
         return 0
     except Exception as exc:
@@ -1155,4 +1270,5 @@ def worker(profile, mode, tutorial=False, stats=False):
 
 
 if __name__ == "__main__":
-    sys.exit(worker(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3 and sys.argv[3] == "tutorial", "mm" in sys.argv[4:]))
+    sys.exit(worker(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3 and sys.argv[3] == "tutorial",
+                    "mm" in sys.argv[4:], "levelup" in sys.argv[4:]))
