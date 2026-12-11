@@ -1,5 +1,6 @@
 """Linux container memory limits (no third-party dependencies)."""
 from pathlib import Path
+import os
 
 MIB = 1024 * 1024
 
@@ -50,7 +51,28 @@ def memory_budget(proc=Path('/proc/self'), root=Path('/')):
             if current == mount:
                 break
             current = current.parent
-    return min(candidates, key=lambda pair: pair[1] - pair[0]) if candidates else None
+    if candidates:
+        return min(candidates, key=lambda pair: pair[1] - pair[0])
+
+    # Fallback for hosts without a visible cgroup memory controller. An explicit
+    # limit is preferred because host MemAvailable may include memory outside a container.
+    try:
+        configured_mib = int(os.environ.get("BOT_MEMORY_LIMIT_MIB", "0"))
+    except ValueError:
+        configured_mib = 0
+    if configured_mib > 0:
+        limit = configured_mib * MIB
+        try:
+            available = None
+            for line in (root / "proc" / "meminfo").read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    available = int(line.split()[1]) * 1024
+                    break
+            if available is not None:
+                return max(0, limit - min(limit, available)), limit
+        except (OSError, ValueError, IndexError):
+            pass
+    return None
 
 
 def launch_headroom(budget, rss_kib):

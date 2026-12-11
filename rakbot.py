@@ -83,6 +83,13 @@ def write_account(path, data):
     tmp.replace(path)
 
 
+def bounded_put(mapping, key, value, limit):
+    """Keep event-derived dictionaries bounded so long sessions cannot grow RAM forever."""
+    if key not in mapping and len(mapping) >= limit:
+        mapping.pop(next(iter(mapping)))
+    mapping[key] = value
+
+
 STATS_REFRESH = 1800.0   # Level UP: как часто перечитывать /mm → «Статистика» (секунды)
 
 
@@ -110,7 +117,7 @@ def get_profile(ip, port, nick, password=None):
     return path
 
 
-def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False):
+def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False, lean=False):
     engine = prepare_engine()
     profile = get_profile(ip, port, nick, password)
     status = profile.with_name("status.json")
@@ -119,11 +126,13 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stat
     status.with_name("spawn_request.json").unlink(missing_ok=True)
     status.with_name("control_request.json").unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in {"BOT_TOKEN", "BOT_OWNER_ID", "BOT_PROXY", "_BBOT_WORKER_PROXY"}}
+    # Limit glibc heap arenas in each child to avoid multiplying allocator overhead.
+    env.setdefault("MALLOC_ARENA_MAX", "2")
     if proxy:
         env["_BBOT_WORKER_PROXY"] = proxy
     process = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if mode == "auto" and tutorial else "skip"]
-        + (["mm"] if stats else []) + (["levelup"] if levelup else []),
+        + (["mm"] if stats else []) + (["levelup"] if levelup else []) + (["lean"] if lean else []),
         cwd=engine, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -213,12 +222,15 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
             pass
 
     account = json.loads(profile.read_text())
+    lean = "lean" in sys.argv[4:]
     proxy = os.environ.pop("_BBOT_WORKER_PROXY", None)
     status = profile.with_name("status.json")
     stopping = False
     request = status.with_name("spawn_request.json")
     control_request = status.with_name("control_request.json")
-    events = deque(maxlen=12)
+    # ZBT keeps only the data needed for connection, queue handling and /mm.
+    # Normal interactive modes retain their richer diagnostic snapshots.
+    events = deque(maxlen=6 if lean else 12)
     lock = Lock()
     spawn_options = None
     spawn_queued = False
@@ -231,10 +243,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
     screen = {}
     buttons = {}
     textdraws = {}
-    recent_text = deque(maxlen=30)
-    unknown_ui = deque(maxlen=15)
-    interface_events = deque(maxlen=20)
-    interaction_events = deque(maxlen=20)
+    recent_text = deque(maxlen=6 if lean else 30)
+    unknown_ui = deque(maxlen=0 if lean else 15)
+    interface_events = deque(maxlen=0 if lean else 20)
+    interaction_events = deque(maxlen=0 if lean else 20)
     unknown_rpcs = {}
     tutorial_seen = False
     tutorial_quest_active = False
@@ -250,7 +262,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
     tutorial_last_point = None
     tutorial_npc = None
     tutorial_npc_answered = None
-    tutorial_trace = deque(maxlen=80)
+    tutorial_trace = deque(maxlen=0 if lean else 80)
     transport_diagnostics = TutorialTransportDiagnostics()
     npc_keys = set()
     frozen = None
@@ -275,7 +287,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
     mm_retry_after = 10.0
     color_re = re.compile(r"\{[0-9A-Fa-f]{6,8}\}")
     account_re = re.compile(r"аккаунт\w*[^0-9\n]{0,12}?([0-9]{1,12})", re.IGNORECASE)
-    mm_trace = deque(maxlen=30)
+    mm_trace = deque(maxlen=6 if lean else 30)
 
     def mm_log(text):
         flat = " ⏎ ".join(color_re.sub("", str(text or "")).split("\n"))
@@ -308,12 +320,13 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
         value = str(value or "").replace(account["password"], "[скрыто]")
         if proxy:
             value = value.replace(proxy, "[прокси скрыт]")
-        return value[:1800]
+        return value[:500 if lean else 1800]
 
     def set_screen(key, text, choices=()):
         with lock:
-            screen[key] = clean(text)
-            buttons[key] = [clean(choice) for choice in choices if choice][:50]
+            bounded_put(screen, key, clean(text), 16 if lean else 64)
+            bounded_put(buttons, key, [clean(choice) for choice in choices if choice][:8 if lean else 30],
+                        16 if lean else 64)
 
     def strings(value, depth=0):
         if depth > 4:
@@ -359,6 +372,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
 
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
+        if lean:
+            return
         with lock:
             recent_text.append("GameText: " + clean(text))
 
@@ -379,23 +394,32 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
+        if lean:
+            return
         with lock:
-            textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
+            bounded_put(textdraws, textdraw_id, (clean(info.get("text")), bool(info.get("selectable"))),
+                        64 if lean else 256)
 
     @emitter.on("OnTextDrawSetString", sync=True)
     def on_textdraw_update(api, textdraw_id, text):
+        if lean:
+            return
         with lock:
             if textdraw_id in textdraws:
-                textdraws[textdraw_id] = (clean(text), textdraws[textdraw_id][1])
+                bounded_put(textdraws, textdraw_id, (clean(text), textdraws[textdraw_id][1]), 256)
 
     @emitter.on("onHideTextDraw", sync=True)
     def on_textdraw_hide(api, textdraw_id):
+        if lean:
+            return
         with lock:
             textdraws.pop(textdraw_id, None)
 
     @emitter.on("onNpcDialog", sync=True)
     def on_npc(api, name, text, model, choices):
         nonlocal tutorial_npc
+        if lean:
+            return
         labels = [f"{item.get('text') or '(без названия)'} (ID {item.get('key')})"
                   for item in choices if isinstance(item, dict)]
         set_screen("NPC", f"{name}\n{text}", labels)
@@ -408,24 +432,34 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
 
     @emitter.on("onDialogNPC", sync=True)
     def on_npc_line(api, duration, text, origin):
+        if lean:
+            return
         set_screen("Реплика NPC", text)
 
     @emitter.on("onNotification", sync=True)
     def on_notification(api, text, button, has_button):
+        if lean:
+            return
         set_screen("Уведомление", text, (button,) if has_button else ())
 
     @emitter.on("onCallNotification", sync=True)
     def on_call_notification(api, header, text, button, notification_type):
+        if lean:
+            return
         set_screen("Боковое уведомление", f"{header}\n{text}", (button,))
 
     @emitter.on("OnFreeze", sync=True)
     def on_freeze(api, value):
+        if lean:
+            return
         nonlocal frozen
         with lock:
             frozen = bool(value)
 
     @emitter.on("OnSetCheckpoint", sync=True)
     def on_checkpoint(api, x, y, z, radius):
+        if lean:
+            return
         nonlocal checkpoint
         with lock:
             checkpoint = [x, y, z, radius]
@@ -434,12 +468,16 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
 
     @emitter.on("OnDisableCheckpoint", sync=True)
     def on_checkpoint_off(api):
+        if lean:
+            return
         nonlocal checkpoint
         with lock:
             checkpoint = None
 
     @emitter.on("OnSetRaceCheckpoint", sync=True)
     def on_race_checkpoint(api, checkpoint_type, position, next_position, radius):
+        if lean:
+            return
         nonlocal race_checkpoint
         with lock:
             race_checkpoint = {"type": checkpoint_type, "position": list(position),
@@ -449,31 +487,41 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
 
     @emitter.on("OnDisableRaceCheckpoint", sync=True)
     def on_race_checkpoint_off(api):
+        if lean:
+            return
         nonlocal race_checkpoint
         with lock:
             race_checkpoint = None
 
     @emitter.on("onSetMapIcon", sync=True)
     def on_map_icon(api, icon_id, xyz, marker_type, style):
+        if lean:
+            return
         with lock:
             marker = {"position": list(xyz), "type": marker_type, "style": style}
             if tutorial and map_icons.get(icon_id) != marker:
                 tutorial_trace.append(f"MapIcon {icon_id}: {marker}")
-            map_icons[icon_id] = marker
+            bounded_put(map_icons, icon_id, marker, 16 if lean else 128)
 
     @emitter.on("onRemoveMapIcon", sync=True)
     def on_map_icon_off(api, icon_id):
+        if lean:
+            return
         with lock:
             map_icons.pop(icon_id, None)
 
     @emitter.on("OnOpenInventory", sync=True)
     def on_inventory(api, items, skin):
+        if lean:
+            return
         nonlocal inventory
         with lock:
             inventory = clean(json.dumps(items, ensure_ascii=False))
 
     @emitter.on("OnCoordMoveEnd", sync=True)
     def on_move_end(api, movement, state):
+        if lean:
+            return
         with lock:
             note("Движение завершено: " + clean(state))
             if tutorial:
@@ -481,6 +529,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
 
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
+        if lean:
+            return
         nonlocal tutorial_seen, tutorial_quest_active, tutorial_task
         nonlocal tutorial_walk_attempted, tutorial_walk_state
         set_screen("Задание", text)
@@ -553,6 +603,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
         if mm["enabled"] and mm["account_id"] is None and mm["sent"]:
             with lock:
                 mm_scan(json.dumps(data, ensure_ascii=False))
+        if lean:
+            return
         with lock:
             if (tutorial and normalize(tutorial_task) == "перекусить в уличном киоске"
                     and interface_id == InterfaceID.SHOP_FOOD and data.get("o") == 1
@@ -680,7 +732,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
         with lock:
             if str(name).casefold().startswith("cin_ftue"):
                 tutorial_seen = True
-            screen["Катсцена"] = clean(name) or "(без названия)"
+            bounded_put(screen, "Катсцена", clean(name) or "(без названия)", 64)
             note("Получена катсцена")
 
     @emitter.on("disconnect", sync=True)
@@ -888,12 +940,28 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
             state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
-        elif now - last_snapshot_at < (5.0 if walker is not None else 3.0):
+        elif now - last_snapshot_at < (10.0 if lean else (5.0 if walker is not None else 3.0)):
             return
         last_snapshot_at = now
         tmp = status.with_suffix(".tmp")
         with lock:
-            details = {"state": state, "in_world": in_world, "failure": last_failure, "spawn_options": spawn_options,
+            if lean:
+                details = {
+                    "state": state, "in_world": in_world, "failure": last_failure,
+                    "spawn_options": spawn_options, "stats": mm["stats_saved"],
+                    "mm_line": mm["line"], "mm_sent": mm["sent"],
+                    "mm_account_id": mm["account_id"], "mm_stage": mm["stage"],
+                    "mm_attempts": mm["attempts"], "mm_trace": list(mm_trace),
+                    "spawn_queued": spawn_queued, "position": server_position,
+                    "server_queue": server_queue, "server_queue_text": server_queue_text,
+                    "events": list(events),
+                    "character": {"id": character.get("id")} if isinstance(character, dict) else None,
+                    "screen_text": [f"{key}: {value}" for key, value in list(screen.items())[:8] if value]
+                                   + list(recent_text),
+                    "screen_buttons": [],
+                }
+            else:
+                details = {"state": state, "in_world": in_world, "failure": last_failure, "spawn_options": spawn_options,
                        "tutorial_task": tutorial_task if tutorial else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
@@ -914,6 +982,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
                        "mm_line": mm["line"], "mm_sent": mm["sent"], "mm_account_id": mm["account_id"],
                        "mm_stage": mm["stage"], "mm_attempts": mm["attempts"], "mm_trace": list(mm_trace),
                        "spawn_queued": spawn_queued, "position": server_position,
+                       "server_queue": server_queue, "server_queue_text": server_queue_text,
                        "events": list(events),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
                        "race_checkpoint": race_checkpoint, "map_icons": dict(list(map_icons.items())[:30]),
@@ -942,7 +1011,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
         try:
             bot = HeadlessBot(
                 account["ip"], account["port"], account["nick"],
-                sync_scheduler=PlayerSyncScheduler(), fps=20 if levelup else 50,
+                sync_scheduler=PlayerSyncScheduler(), fps=20 if (levelup or lean) else 50,
                 proxy_address=proxy,
                 json_ui=JsonUIConfig(console_output=False),
                 registration=RegistrationConfig(
@@ -1228,14 +1297,17 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
                                         note("Ошибка отправки " + mm_command + " (" + type(exc).__name__ + ")")
                 api = bot.api
                 dialog = api.GetDialog()
-                character = {
-                    "id": api.getbotid(), "position": api.getbotposition(),
-                    "target": api.getbottargetposition(), "interior": api.getbotinterior(),
-                    "health": api.getbothealth(), "armour": api.getbotarmour(),
-                    "money": api.getbotmoney(), "skin": api.getbotskin(),
-                    "sync": api.getbotsyncstate(),
-                    "dialog": safe_interface_value(dialog) if dialog else None,
-                }
+                if lean:
+                    character = {"id": api.getbotid()}
+                else:
+                    character = {
+                        "id": api.getbotid(), "position": api.getbotposition(),
+                        "target": api.getbottargetposition(), "interior": api.getbotinterior(),
+                        "health": api.getbothealth(), "armour": api.getbotarmour(),
+                        "money": api.getbotmoney(), "skin": api.getbotskin(),
+                        "sync": api.getbotsyncstate(),
+                        "dialog": safe_interface_value(dialog) if dialog else None,
+                    }
                 if tutorial and time.monotonic() >= next_label_scan:
                     next_label_scan = time.monotonic() + 5.0
                     position = character["position"]

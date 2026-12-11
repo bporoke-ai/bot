@@ -450,6 +450,7 @@ def menu():
     return keyboard([
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
+        [("🧪 ZBT – 2 Bots", "mode:zbt"), ("📄 account.json", "zbt:file")],
         [("📝 Регистрация в JSON", "mode:register"), ("📄 accounts.json", "reg:file")],
         [("⬆️ Level UP", "mode:levelup")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
@@ -461,7 +462,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — афк-прокачка уровня\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n🧪 ZBT – 2 Bots — тестовые клиенты через PyRakBR\n⬆️ Level UP — афк-прокачка уровня\n📊 Статус — управление и обучение", reply_markup=menu())
 
 
 async def begin_mode(update, context, mode):
@@ -472,6 +473,10 @@ async def begin_mode(update, context, mode):
     if mode == "register":
         context.user_data.update(step="reg_endpoint", mode="auto", register=True, accounts=[])
         await show_screen(update, "Введите IP:Port сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        return
+    if mode == "zbt":
+        context.user_data.update(step="zbt_endpoint", mode="zbt", zbt=True, accounts=[])
+        await show_screen(update, "🧪 ZBT – 2 Bots\n\nКлиенты подключаются через встроенный движок PyRakBR. Запуск последовательный, с паузой и проверкой доступной RAM; каждый аккаунт сохраняется в собственный account.json, статистика /mm добавляется после входа.\n\nВведите IP:Port тестового сервера:", reply_markup=keyboard([[ ("↩ Отмена", "menu")]]))
         return
     if mode == "levelup":
         context.user_data.update(step="lvl_endpoint", mode="levelup")
@@ -521,6 +526,10 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await receive_reg_endpoint(update, context, value)
     elif data.get("step") == "reg_count":
         await receive_reg_count(update, context, value)
+    elif data.get("step") == "zbt_endpoint":
+        await receive_zbt_endpoint(update, context, value)
+    elif data.get("step") == "zbt_count":
+        await receive_zbt_count(update, context, value)
     elif data.get("step") == "count":
         await set_count(update, context, value)
     elif data.get("step") == "ip":
@@ -577,6 +586,37 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 REG_MAX = 3000
+ZBT_MAX = 999
+
+
+async def receive_zbt_endpoint(update, context, value):
+    data = context.user_data
+    host, _, port = value.partition(":")
+    try:
+        ip = IPv4Address(host.strip())
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise AddressValueError()
+        if not port.isascii() or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            raise ValueError()
+    except (AddressValueError, ValueError):
+        await show_screen(update, "Формат: публичный IPv4:порт тестового сервера, например 80.66.82.51:5125. Попробуйте ещё раз:")
+        return
+    data.update(ip=str(ip), port=int(port), step="zbt_count")
+    await show_screen(update, f"Сколько тестовых ботов запустить? (1–{ZBT_MAX})\n\nФактическое число запусков дополнительно ограничивается доступной RAM и настройкой BOT_MAX.")
+
+
+async def receive_zbt_count(update, context, value):
+    data = context.user_data
+    if not value.isascii() or not value.isdecimal() or len(value) > len(str(ZBT_MAX)) or not 1 <= int(value) <= ZBT_MAX:
+        await show_screen(update, f"Введите целое число от 1 до {ZBT_MAX}:")
+        return
+    data["count"] = int(value)
+    used = set()
+    for _ in range(data["count"]):
+        nick = rakbot.random_nick(data["ip"], data["port"], used)
+        used.add(nick.casefold())
+        data["accounts"].append((nick, None))
+    await launch_accounts(update, context)
 
 
 async def receive_reg_endpoint(update, context, value):
@@ -618,7 +658,9 @@ async def accept_password(update, context, password):
 async def launch_accounts(update, context):
     data = context.user_data
     register = data.get("register") is True
-    if running(context) or not 1 <= data["count"] <= (REG_MAX if register else max_bots()):
+    zbt = data.get("zbt") is True
+    limit = min(ZBT_MAX, max_bots()) if zbt else (REG_MAX if register else max_bots())
+    if running(context) or not 1 <= data["count"] <= limit:
         data.clear()
         await show_screen(update, "Запуск недоступен. Проверьте лимит и остановите текущие процессы.", reply_markup=menu())
         return
@@ -637,13 +679,15 @@ async def launch_accounts(update, context):
     tutorial = mode == "auto" and not register and load_settings().get("tutorial") is True
     data.clear()
     shared = context.bot_data
-    shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
+    shared.update(batch_total=count, batch_attempted=0, stop_launch=False, zbt=zbt,
+                  zbt_endpoint=f"{ip}:{port}" if zbt else None)
     shared["reg"] = ({"ip": ip, "port": port, "total": count, "created": 0, "with_id": 0, "failed": 0, "current": "—",
                       "started": time.strftime("%d.%m.%Y %H:%M:%S")} if register else None)
     await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
     progress = await update.effective_chat.send_message(
         "📝 Регистрация\n\nПодготовка запуска\n\n" + reg_summary(shared["reg"]) if register else
-        "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared),
+        ("🧪 ZBT – 2 Bots\n\nПодготовка запуска\n\n" + batch_summary(shared) if zbt else
+         "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)),
         reply_markup=keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if register else None,
     )
     shared["launch_task"] = asyncio.create_task(
@@ -709,7 +753,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
         nonlocal previous
         reg = shared.get("reg")
         text = ("📝 Регистрация\n\n" + header + "\n\n" + reg_summary(reg)) if reg else \
-            "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
+            (("🧪 ZBT – 2 Bots\n\n" if shared.get("zbt") else "📡 Статус подключений\n\n")
+             + header + "\n\n" + batch_summary(shared))
         if text != previous:
             try:
                 markup = keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if shared.get("reg") and not final else None
@@ -744,7 +789,10 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 reg["current"] = nick
                 await publish(f"Регистрация #{number} из {len(accounts)}")
             try:
-                process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial, bool(reg))
+                engine_mode = "auto" if mode == "zbt" else mode
+                process, status = await asyncio.to_thread(
+                    rakbot.launch, ip, port, nick, engine_mode, password, proxy, tutorial,
+                    bool(reg) or mode == "zbt", False, bool(shared.get("zbt")))
             except Exception as exc:
                 logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
             else:
@@ -1662,13 +1710,40 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                                                       caption=f"Аккаунтов: {len(data)}. Файл содержит пароли: не публикуйте его.")
         else:
             await update.effective_chat.send_message("Данных аккаунтов пока нет.")
+    elif action == "zbt:file":
+        endpoint = context.bot_data.get("zbt_endpoint")
+        if not endpoint:
+            await update.effective_chat.send_message("Сначала запустите ZBT, чтобы определить сервер и профили.", reply_markup=menu())
+            return
+        host, _, port_text = endpoint.partition(":")
+        try:
+            port = int(port_text)
+        except ValueError:
+            port = -1
+        records = []
+        profiles = rakbot.DATA / "profiles"
+        if profiles.is_dir():
+            prefix = f"{host}_{port}_"
+            for profile in profiles.glob(prefix + "*/account.json"):
+                try:
+                    item = json.loads(profile.read_text(encoding="utf-8"))
+                    if isinstance(item, dict):
+                        records.append(item)
+                except (OSError, ValueError):
+                    continue
+        if records:
+            payload = io.BytesIO(json.dumps(records, ensure_ascii=False, indent=2).encode("utf-8"))
+            await update.effective_chat.send_document(payload, filename="account.json",
+                                                      caption=f"ZBT профилей: {len(records)}. Файл содержит пароли: не публикуйте его.")
+        else:
+            await update.effective_chat.send_message("account.json пока не содержит профилей для этого сервера.")
     elif action == "reg:file":
         if registry.PATH.is_file():
             with registry.PATH.open("rb") as f:
                 await update.effective_chat.send_document(f, filename="accounts.json", caption=f"Записей: {registry.count()}")
         else:
             await update.effective_chat.send_message("accounts.json пока пуст.")
-    elif action in ("mode:existing", "mode:auto", "mode:register", "mode:levelup"):
+    elif action in ("mode:existing", "mode:auto", "mode:register", "mode:levelup", "mode:zbt"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])
