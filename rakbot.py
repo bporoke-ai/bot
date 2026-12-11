@@ -231,6 +231,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
     # ZBT keeps only the data needed for connection, queue handling and /mm.
     # Normal interactive modes retain their richer diagnostic snapshots.
     events = deque(maxlen=6 if lean else 12)
+    # Metadata-only packet trace: never persist payloads, passwords, or auth keys.
+    network_trace = deque(maxlen=16)
     lock = Lock()
     spawn_options = None
     spawn_queued = False
@@ -660,6 +662,32 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
             last_failure = {"code": code, "stage": clean(stage), "reason": clean(reason)}
             note(f"{code}: {last_failure['stage']} — {last_failure['reason']}")
 
+    @emitter.on("onRequestConnect", sync=True)
+    def on_request_connect(api):
+        with lock:
+            network_trace.append({"direction": "send", "event": "OPEN_CONNECTION_REQUEST",
+                                  "time": time.strftime("%H:%M:%S", time.gmtime())})
+            note("Отправлен RakNet OPEN_CONNECTION_REQUEST")
+
+    @emitter.on("onOpenConnectionReplyTimeout", sync=True)
+    def on_open_connection_timeout(api, attempts, ip, port):
+        record_failure("handshake_timeout", "open_connection_reply",
+                       f"Нет OPEN_CONNECTION_REPLY после {attempts} попыток к {ip}:{port}; проверьте UDP и порт сервера")
+
+    @emitter.on("onSendPacket", sync=True)
+    def on_send_packet(api, packet_id, body):
+        with lock:
+            network_trace.append({"direction": "send", "packet_id": int(packet_id),
+                                  "bytes": len(body) if isinstance(body, (bytes, bytearray)) else None,
+                                  "time": time.strftime("%H:%M:%S", time.gmtime())})
+
+    @emitter.on("onReceivePacket", sync=True)
+    def on_receive_packet(api, packet_id, payload):
+        with lock:
+            network_trace.append({"direction": "receive", "packet_id": int(packet_id),
+                                  "bytes": len(payload) if isinstance(payload, (bytes, bytearray)) else None,
+                                  "time": time.strftime("%H:%M:%S", time.gmtime())})
+
     @emitter.on("onHandshakeFailed", sync=True)
     def on_handshake_failed(api, stage, reason, ip, port):
         if stage == "transport":
@@ -954,7 +982,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
                     "mm_attempts": mm["attempts"], "mm_trace": list(mm_trace),
                     "spawn_queued": spawn_queued, "position": server_position,
                     "server_queue": server_queue, "server_queue_text": server_queue_text,
-                    "events": list(events),
+                    "events": list(events), "network_trace": list(network_trace),
                     "character": {"id": character.get("id")} if isinstance(character, dict) else None,
                     "screen_text": [f"{key}: {value}" for key, value in list(screen.items())[:8] if value]
                                    + list(recent_text),
@@ -983,7 +1011,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
                        "mm_stage": mm["stage"], "mm_attempts": mm["attempts"], "mm_trace": list(mm_trace),
                        "spawn_queued": spawn_queued, "position": server_position,
                        "server_queue": server_queue, "server_queue_text": server_queue_text,
-                       "events": list(events),
+                       "events": list(events), "network_trace": list(network_trace),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
                        "race_checkpoint": race_checkpoint, "map_icons": dict(list(map_icons.items())[:30]),
                        "nearby_labels": nearby_labels, "nearby_pickups": nearby_pickups,

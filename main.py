@@ -1359,6 +1359,16 @@ def format_status(number, entry):
     failure = details.get("failure")
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
+    trace = details.get("network_trace") or []
+    if trace:
+        lines.append("Сетевой след (последние события):")
+        for item in trace[-8:]:
+            if not isinstance(item, dict):
+                continue
+            direction = "←" if item.get("direction") == "receive" else "→"
+            label = item.get("event") or f"packet {item.get('packet_id', '?')}"
+            size = item.get("bytes")
+            lines.append(f"{item.get('time', '--:--:--')} {direction} {label}" + (f" ({size} байт)" if size is not None else ""))
     if entry.get("launch_timeout"):
         lines.append("Превышено время ожидания входа (60 сек.)")
     if entry.get("levelup"):
