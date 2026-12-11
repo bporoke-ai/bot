@@ -224,6 +224,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
     spawn_queued = False
     server_position = None
     auth_block = None
+    server_queue = False
+    server_queue_text = None
     network_failure = None
     last_failure = None
     screen = {}
@@ -328,10 +330,29 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
             return [text for item in value[:20] for text in strings(item, depth + 1)][:20]
         return []
 
+    def looks_like_server_queue(message):
+        plain = re.sub(r"\\{[0-9A-Fa-f]{6,8}\\}", "", str(message or "")).casefold()
+        markers = (
+            "queue", "in queue", "position in queue", "waiting queue",
+            "очеред", "в очереди", "место в очереди", "ожидайте своей очереди",
+            "сервер заполнен", "server is full", "server full", "please wait",
+        )
+        return any(marker in plain for marker in markers)
+
     @emitter.on("onShowChat", sync=True)
     def on_chat(api, message):
+        nonlocal server_queue, server_queue_text
         with lock:
             mm_scan(message)
+            if looks_like_server_queue(message):
+                server_queue = True
+                server_queue_text = clean(message)[:300]
+                note("Сервер сообщил об очереди: " + server_queue_text)
+            elif server_queue and any(token in str(message or "").casefold()
+                                      for token in ("добро пожал", "welcome", "успеш", "вы вошли")):
+                server_queue = False
+                server_queue_text = None
+                note("Ожидание очереди завершено")
             if mm["enabled"] and mm["sent"] and mm["account_id"] is None:
                 mm_log("ЧАТ " + str(message))
             recent_text.append("Чат: " + clean(message))
@@ -990,6 +1011,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False):
                         with lock:
                             note("Выбор спавна отклонён: ID не подтверждён меню")
                 auth_state = bot.session.registration.status()["state"]
+                if auth_state in ("authenticated", "submitted") and world_seen:
+                    with lock:
+                        server_queue = False
+                        server_queue_text = None
                 if mm["enabled"] and auth_state in ("authenticated", "submitted"):
                     with lock:
                         first_spawn = next((v for v in (spawn_options or []) if type(v) is int), None)

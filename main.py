@@ -206,11 +206,11 @@ def stop_messages(shared):
 def message_options():
     data = load_settings()
     texts = data.get("message_texts", [])
-    interval = data.get("message_interval", 60)
+    interval = data.get("message_interval", 30)
     if not isinstance(texts, list) or not all(isinstance(t, str) and t.strip() and not t.lstrip().startswith("/") and len(t.encode("utf-8")) <= 240 for t in texts):
         texts = []
-    if type(interval) is not int or not 60 <= interval <= 86400:
-        interval = 60
+    if type(interval) is not int or not 30 <= interval <= 86400:
+        interval = 30
     return texts, interval
 
 
@@ -250,7 +250,7 @@ async def show_message_settings(update, context, action):
         body = "Пришлите тексты одним сообщением, каждый с новой строки (до 20, до 240 байт каждый). «Очистить» удалит список. Только обычные сообщения, не команды."
     elif action == "settings:text_interval":
         context.user_data["step"] = "message_interval"
-        body = "Введите интервал в секундах от 60 до 86400."
+        body = "Введите интервал в секундах от 30 до 86400."
     else:
         active = context.bot_data.get("message_bot") if message_running(context.bot_data) else None
         active_text = "автоочередь" if active == "auto" else active if active is not None else "нет"
@@ -272,8 +272,8 @@ async def receive_message_settings(update, context, value):
             return
         changes = {"message_texts": texts}
     else:
-        if not re.fullmatch(r"[0-9]{2,5}", value) or not 60 <= int(value) <= 86400:
-            await show_screen(update, "Введите от 60 до 86400 секунд.")
+        if not re.fullmatch(r"[0-9]{2,5}", value) or not 30 <= int(value) <= 86400:
+            await show_screen(update, "Введите от 30 до 86400 секунд.")
             return
         changes = {"message_interval": int(value)}
     try:
@@ -315,22 +315,20 @@ async def periodic_messages(shared, entry, texts, interval):
 
 
 async def periodic_auto_messages(shared, texts, interval, endpoint):
-    last = 0
+    """Рассылка одного цикла всем активным ботам на разрешённом сервере."""
     try:
         while True:
             await asyncio.sleep(interval)
             entries = shared.get("bots", {})
             launch = shared.get("launch_task")
-            if (launch is None or launch.done()) and not any(
-                    entry["process"].poll() is None for entry in entries.values()):
+            active = [entry for entry in entries.values()
+                      if entry.get("endpoint") == endpoint
+                      and entry["process"].poll() is None]
+            if (launch is None or launch.done()) and not active:
                 return
-            ready = sorted(number for number, entry in entries.items()
-                           if entry.get("endpoint") == endpoint and entry["process"].poll() is None
-                           and world_evidence(read_state_info(entry)))
-            for number in [n for n in ready if n > last] + [n for n in ready if n <= last]:
-                if queue_scheduled_message(entries[number], texts):
-                    last = number
-                    break
+            for entry in active:
+                if autotext_ready(entry):
+                    queue_scheduled_message(entry, texts)
     except OSError:
         logging.getLogger(__name__).warning("Autotext stopped: request write failed")
 
@@ -357,8 +355,9 @@ async def toggle_messages(update, context, number):
             message = "Нужен работающий бот с подтверждённым входом."
         else:
             shared["message_bot"] = int(number)
-            shared["message_task"] = asyncio.create_task(periodic_messages(shared, entry, texts, interval))
-            message = f"Автотекст включён. Первое сообщение через {interval} сек. Остановить можно здесь или в настройках."
+            shared["message_task"] = asyncio.create_task(
+                periodic_auto_messages(shared, texts, interval, entry["endpoint"]))
+            message = f"Автотекст включён для всех активных ботов этого сервера. Интервал {interval} сек."
     await show_screen(update, message, reply_markup=bot_keyboard(context, int(number), entry))
 
 
@@ -652,7 +651,7 @@ async def launch_accounts(update, context):
     )
     endpoint = os.environ.get("BOT_AUTOTEXT_TEST_ENDPOINT")
     texts, interval = message_options()
-    if mode == "auto" and auto_messages_enabled() and texts and endpoint == f"{ip}:{port}":
+    if auto_messages_enabled() and texts and endpoint == f"{ip}:{port}":
         shared["message_bot"] = "auto"
         shared["message_task"] = asyncio.create_task(periodic_auto_messages(shared, texts, interval, endpoint))
 
@@ -756,6 +755,10 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 while not shared["stop_launch"] and process.poll() is None:
                     await publish(f"Подключение бота #{number} из {len(accounts)}")
                     state = read_state(entry)
+                    details = read_status(entry)
+                    if details.get("server_queue"):
+                        deadline = asyncio.get_running_loop().time() + 600
+                        await publish(f"Бот #{number} ожидает очередь сервера")
                     if state in ("authenticated", "submitted"):
                         if reg:
                             saved = await record_registration(shared, entry, reg, nick, password, ip, port, publish)
@@ -914,6 +917,12 @@ async def start_levelup(update, context, accounts):
         f"Боты стартуют по очереди с паузой {LEVELUP_STAGGER} сек.", reply_markup=markup)
     shared["launch_task"] = asyncio.create_task(
         run_levelup_group(shared, update.effective_chat, progress, markup, ip, port, accounts, proxy, infos))
+    endpoint = os.environ.get("BOT_AUTOTEXT_TEST_ENDPOINT")
+    texts, interval = message_options()
+    if auto_messages_enabled() and texts and endpoint == f"{ip}:{port}":
+        shared["message_bot"] = "auto"
+        shared["message_task"] = asyncio.create_task(
+            periodic_auto_messages(shared, texts, interval, endpoint))
 
 
 def levelup_board(shared, infos, ip, port):
@@ -927,6 +936,8 @@ def levelup_board(shared, infos, ip, port):
             icon, text = "🔴", info["event"]
         elif info.get("stop"):
             icon, text = "⏹", "остановлен"
+        elif info.get("server_queue"):
+            icon, text = "🟡", "ожидает в очереди сервера"
         elif info["online"]:
             icon = "🟢"
             if walker.get("walking"):
@@ -1060,6 +1071,12 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 deadline = loop.time() + 90
                 while not levelup_halted(shared, info) and process.poll() is None:
                     state = read_state(entry)
+                    details = read_status(entry)
+                    if details.get("server_queue"):
+                        info.update(server_queue=True, event="ожидает в очереди сервера")
+                        deadline = loop.time() + 600
+                    else:
+                        info["server_queue"] = False
                     if state in LEVELUP_ONLINE:
                         if online_at is None:
                             online_at = loop.time()
